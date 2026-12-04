@@ -23,7 +23,7 @@ impl DelayNs for VirtualClock {
 /// The embedded-hal error of [`I2cBus`]: says whether the address or a data byte was not
 /// acknowledged (a busy EEPROM leaves its address unacknowledged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HalNack(Nacked);
+pub struct HalNack(pub(crate) Nacked);
 
 impl HalNack {
     /// Whether the address was not acknowledged (no target, or the target is busy).

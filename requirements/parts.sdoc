@@ -64,7 +64,7 @@ ELEMENTS:
 STATEMENT: >>>
 Component requirements of weft-parts: chip data and behavioural chip models. Each requirement is traced to the code that implements it and to the tests that verify it by @relation markers in src/ and tests/. The gate in tests/requirements.rs fails when an Active requirement verified by Test has no implementation or no test reference, or when a marker names an unknown requirement.
 
-weft-parts is development and test tooling: it does not run on devices and refines no system requirement, so SATISFIES is empty. Design: weft-design docs/04-decisions.md (Board simulation, Time in the models) and docs/21-pins-and-nets.md.
+weft-parts is development and test tooling: it does not run on devices and refines no system requirement, so SATISFIES is empty. Design: weft-design docs/04-decisions.md (Board simulation, Time in the models, Event scheduler), docs/21-pins-and-nets.md and docs/23-scheduler.md.
 <<<
 
 [[SECTION]]
@@ -233,6 +233,59 @@ The board simulation shall place a model for every component whose part has one,
 <<<
 RATIONALE: >>>
 Interrupt, ready, load and write-protect lines are part of how firmware uses the chips (weft-design docs/21 §1 to §3).
+<<<
+
+[[/SECTION]]
+
+[[SECTION]]
+TITLE: Scheduling
+
+[REQUIREMENT]
+UID: PRT-013
+STATUS: Active
+VERIFICATION: Test
+TITLE: Deterministic scheduling
+STATEMENT: >>>
+The scheduler shall run model events and initiators by time; at equal times model events first, then initiators in the order they were queued. The same inputs shall give the same trace on every run. A panicking initiator shall stop the run with its name and message.
+<<<
+RATIONALE: >>>
+Simulation failures must reproduce; thread timing must not decide the order (weft-design docs/23 §3.3).
+<<<
+
+[REQUIREMENT]
+UID: PRT-014
+STATUS: Active
+VERIFICATION: Test
+TITLE: Blocking initiators
+STATEMENT: >>>
+Initiators shall be blocking code with their own local time: delays, I2C transfers, net drives and reads, and embedded-hal DelayNs and I2c, so MCU drivers run unchanged. Only one initiator shall run at a time.
+<<<
+RATIONALE: >>>
+Existing embedded-hal drivers and test benches are blocking (weft-design docs/23 §3.2).
+<<<
+
+[REQUIREMENT]
+UID: PRT-015
+STATUS: Active
+VERIFICATION: Test
+TITLE: Quantum
+STATEMENT: >>>
+With quantum zero an initiator shall synchronise with global time before every transaction and net access. With a quantum q > 0 delays shall only move its local time until it is more than q ahead of global time.
+<<<
+RATIONALE: >>>
+Exact order by default; temporal decoupling trades accuracy for fewer handovers (weft-design docs/23 §3.4).
+<<<
+
+[REQUIREMENT]
+UID: PRT-016
+STATUS: Active
+VERIFICATION: Test
+TITLE: Waiting on nets
+STATEMENT: >>>
+An initiator shall be able to wait for a rising, falling or any change of a net, with an optional timeout, and resume at the edge's time or at the timeout. Initiators still waiting when a run ends shall be listed, and dropping the scheduler shall end their threads.
+<<<
+RATIONALE: >>>
+Firmware sleeps until ALERT or RDY changes (weft-design docs/23 §3.6, §3.7).
 <<<
 
 [[/SECTION]]

@@ -28,6 +28,7 @@ mod board;
 mod hal;
 mod mcp4728;
 mod net;
+mod sched;
 mod time;
 
 use std::any::Any;
@@ -41,6 +42,9 @@ pub use board::{BoardSim, Edge, Finding};
 pub use hal::HalNack;
 pub use mcp4728::{Channel as Mcp4728Channel, Mcp4728};
 pub use net::{Drive, NetState, PinDir, Pull, resolve};
+#[cfg(feature = "embedded-hal")]
+pub use sched::CxI2c;
+pub use sched::{Cx, EdgeDir, RunError, Scheduler, TraceEntry, UnknownNet};
 pub use time::{Clock, ClockDomain, HostClock, SimTime, VirtualClock};
 
 use crate::chip::Sim;
@@ -258,6 +262,11 @@ impl I2cBus {
     /// The bus clock's current time.
     pub fn now(&self) -> SimTime {
         self.clock.now()
+    }
+
+    /// When the last transfer ended (its stop condition); the next transfer starts no earlier.
+    pub fn busy_until(&self) -> SimTime {
+        self.last_end
     }
 
     /// The earliest [`I2cTarget::next_event`] of all models.

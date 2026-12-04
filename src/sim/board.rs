@@ -297,6 +297,12 @@ impl BoardSim {
         true
     }
 
+    /// The earliest time a model changes state on its own ([`I2cTarget::next_event`] of every
+    /// bus), for a scheduler.
+    pub fn next_event(&self) -> Option<SimTime> {
+        self.buses.values().filter_map(I2cBus::next_event).min()
+    }
+
     /// Advances time to `t`, settling the nets at every model event on the way. Meant for a
     /// virtual clock; with a clock that follows real time it stops at the first event that
     /// lies in the future.
