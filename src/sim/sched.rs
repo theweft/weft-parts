@@ -723,11 +723,14 @@ impl Cx {
     }
 
     /// With quantum zero: lets the initiators and model events due at this initiator's local time
-    /// run first, so their changes at this very time are on the board.
+    /// run first, so their changes at this very time are on the board. No handover when none is
+    /// due.
     pub(crate) fn yield_at_now(&self) {
         let mut st = self.shared.lock();
-        if st.quantum.is_zero() {
-            let local = st.inits[self.id].local;
+        let local = st.inits[self.id].local;
+        let due = st.queue.keys().next().is_some_and(|&(at, _)| at <= local)
+            || st.board.next_event().is_some_and(|at| at <= local);
+        if st.quantum.is_zero() && due {
             st.enqueue(self.id, local);
             drop(self.yield_now(st));
         }

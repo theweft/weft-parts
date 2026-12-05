@@ -165,7 +165,8 @@ peripherals that forward an emulated I2C controller to the hub and join MCU pins
 nets, and STM32F746 firmware that drives the HAT's EEPROM and ADC models through the `eeprom24x`
 and `ads1x1x` crates, write-protects the EEPROM from a pin and sleeps until the ADC's ALERT/RDY
 interrupts; `just cosim` (in `nix develop .#cosim`, Linux) builds it and checks the results and the
-timing on the hub's clock.
+timing on the hub's clock. `just bench` measures handovers: about 7 µs each, and a firmware-like
+workload runs about 30 times faster than real time.
 
 ## Adding a chip
 

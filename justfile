@@ -66,3 +66,7 @@ ci: fmt-check clippy test deny licenses typos doc requirements
 cosim:
     cd cosim/renode/firmware && cargo fmt --check && cargo clippy --locked --release -- -D warnings && cargo build --locked --release
     cargo test --locked --test renode -- --ignored --nocapture
+
+# Handover benchmark (weft-design docs/23 §7 step 2): prints a table; timings depend on the machine.
+bench:
+    cargo test --locked --release --test handover -- --ignored --nocapture
