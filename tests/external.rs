@@ -177,6 +177,44 @@ fn an_external_simulator_sees_the_same_times_as_an_in_process_initiator() {
     assert!(sched.all_done());
 }
 
+/// `sync` names the next model event: syncing then delivers ALERT's edge at its own time, the
+/// edge a wait would see.
+/// @relation(PRT-017, scope=function)
+#[test]
+fn sync_names_the_next_model_event() {
+    let (_, _, edge) = native_times();
+    let mut sched = scheduler();
+    sched.with_board(|b| b.chip_mut::<Ads1115>("U1").unwrap().set_input(0, 0.5));
+    let fake = external(&mut sched, "mcu", move |mut sim| {
+        sim.reply("hello 1 mcu");
+        let reply = sim.reply("watch 0 ALERT");
+        assert!(
+            reply.starts_with("ok 0 ") && reply.ends_with(" high"),
+            "{reply}"
+        );
+        let alert = reply.split(' ').nth(2).unwrap().to_owned();
+        assert_eq!(sim.reply("sync 0"), "ok 0 -", "nothing runs on its own yet");
+        // The EEPROM write and read-back of native_times, then the ADC configuration.
+        let reply = sim.reply("i2c 0 SDA 0x50 w0000aabb");
+        let written = number(reply.strip_prefix("ok ").unwrap());
+        let reply = sim.reply(&format!("i2c {} SDA 80 w0000 r2", written + 6 * MS));
+        let mut t = number(reply.split(' ').nth(1).unwrap());
+        for bytes in ADS_CONFIG {
+            let reply = sim.reply(&format!("i2c {t} SDA 0x48 w{}", hex(&bytes)));
+            t = number(reply.strip_prefix("ok ").unwrap());
+        }
+        let reply = sim.reply(&format!("sync {t}"));
+        let next = number(reply.split(' ').nth(2).unwrap());
+        assert_eq!(next, edge, "the conversion's end");
+        let (events, reply) = sim.ask(&format!("sync {next}"));
+        assert_eq!(events, [format!("event {edge} {alert} low")]);
+        assert!(reply.starts_with(&format!("ok {next} ")), "{reply}");
+        sim.reply(&format!("bye {next}"))
+    });
+    sched.run_until(ms(50)).unwrap();
+    assert!(fake.join().unwrap().starts_with("ok "));
+}
+
 /// An in-process initiator pulls ALERT low at 5 ms and releases it at 6 ms.
 fn pulse_alert(sched: &mut Scheduler) {
     sched
@@ -236,11 +274,11 @@ fn watched_edges_come_before_the_reply_in_order() {
         transcript,
         [
             "hello 1 0 0".to_owned(),
-            "ok 0".to_owned(),
+            format!("ok 0 {alert} high"),
             format!("event {} {alert} low", 5 * MS),
             format!("event {} {alert} high", 6 * MS),
-            format!("ok {}", 7 * MS),
-            format!("ok {}", 10 * MS),
+            format!("ok {} -", 7 * MS),
+            format!("ok {} -", 10 * MS),
             format!("ok {}", 11 * MS),
             format!("ok {} low", 11 * MS),
             format!("ok {}", 12 * MS),
@@ -260,11 +298,11 @@ fn with_a_quantum_edges_arrive_late_but_in_order() {
         transcript,
         [
             format!("hello 1 0 {}", 8 * MS),
-            "ok 0".to_owned(),
-            format!("ok {}", 7 * MS),
+            format!("ok 0 {alert} high"),
+            format!("ok {} -", 7 * MS),
             format!("event {} {alert} low", 5 * MS),
             format!("event {} {alert} high", 6 * MS),
-            format!("ok {}", 10 * MS),
+            format!("ok {} -", 10 * MS),
             format!("ok {}", 11 * MS),
             format!("ok {} low", 11 * MS),
             format!("ok {}", 12 * MS),
@@ -300,9 +338,9 @@ fn changes_made_ahead_of_time_are_held_until_due() {
     assert_eq!(
         transcript,
         [
-            "ok 0".to_owned(),
+            format!("ok 0 {alert} high"),
             format!("event {} {alert} low", 5 * MS),
-            format!("ok {}", 5 * MS),
+            format!("ok {} -", 5 * MS),
             format!("event {} {alert} high", 6 * MS),
             format!("ok {}", 7 * MS),
         ]

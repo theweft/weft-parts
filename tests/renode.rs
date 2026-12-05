@@ -3,7 +3,8 @@
 
 //! Co-simulation with Renode (weft-design docs/23 §9): an emulated STM32F746 runs firmware with
 //! off-the-shelf drivers (cosim/renode/firmware) against the HAT's EEPROM and ADC models, joined
-//! as an external initiator through cosim/renode/WeftHubI2C.cs.
+//! as an external initiator through cosim/renode/WeftHub.cs: I2C, the EEPROM's WP driven from PB0,
+//! and the ADC's ALERT/RDY on PA0 as an interrupt.
 //!
 //! Needs Renode and the firmware: `just cosim` (in `nix develop .#cosim`).
 #![allow(
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use weft_parts::Library;
 use weft_parts::board::{Rails, kicad};
-use weft_parts::sim::{Ads1115, Scheduler, SimTime, TraceEntry};
+use weft_parts::sim::{Ads1115, NetState, Scheduler, SimTime, TraceEntry};
 
 fn firmware() -> PathBuf {
     std::env::var_os("WEFT_COSIM_FIRMWARE").map_or_else(
@@ -74,17 +75,25 @@ impl Write for Logged {
     }
 }
 
-/// Writes the platform (the STM32F746 plus a hub peripheral per chip address) and the Renode
-/// script; returns the script and the UART output file.
+/// Writes the platform (the STM32F746, a hub peripheral per chip address and per joined net) and
+/// the Renode script; returns the script and the UART output file.
+///
+/// A later connection of a pin replaces the earlier one: Renode's stm32f746.repl maps timer inputs
+/// at its end and so cuts PA0 (and most timer pins) off SYSCFG and EXTI. The platform restores
+/// PA0's route next to its timers, and keeps PB0's when it adds the WP net.
 fn write_scripts(work: &Path, elf: &Path, port: u16) -> (PathBuf, PathBuf) {
-    let peripheral = Path::new(env!("CARGO_MANIFEST_DIR")).join("cosim/renode/WeftHubI2C.cs");
+    let peripheral = Path::new(env!("CARGO_MANIFEST_DIR")).join("cosim/renode/WeftHub.cs");
     let repl = work.join("hub.repl");
     std::fs::write(
         &repl,
         format!(
             "using \"platforms/cpus/stm32f746.repl\"\n\n\
              adc: Weft.WeftHubI2C @ i2c1 0x48\n    port: {port}\n    address: 0x48\n\n\
-             eeprom: Weft.WeftHubI2C @ i2c1 0x50\n    port: {port}\n    address: 0x50\n"
+             eeprom: Weft.WeftHubI2C @ i2c1 0x50\n    port: {port}\n    address: 0x50\n\n\
+             alert: Weft.WeftHubNet @ none\n    port: {port}\n    net: \"ALERT\"\n    -> gpioPortA@0\n\n\
+             wp: Weft.WeftHubNet @ none\n    port: {port}\n    net: \"EEPROM_WP\"\n    mode: \"pushpull\"\n\n\
+             gpioPortB:\n    0 -> wp@0 | syscfg#1@0 | timer1@01 | timer3@02 | timer8@01\n\n\
+             gpioPortA:\n    0 -> syscfg#0@0 | timer2@00 | timer5@00\n"
         ),
     )
     .unwrap();
@@ -204,7 +213,11 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
     let library = Library::builtin().unwrap();
     let rails = Rails::from_parts(&board, &library);
     let mut sched = Scheduler::new(&board, &library, &rails).unwrap();
-    sched.with_board(|b| b.chip_mut::<Ads1115>("U1").unwrap().set_input(0, 0.5));
+    sched.with_board(|b| {
+        let adc = b.chip_mut::<Ads1115>("U1").unwrap();
+        adc.set_input(0, 0.5);
+        adc.set_input(1, 1.0);
+    });
     let stream = accept(&listener, &mut renode, &work);
     let log = std::fs::File::create(work.join("session.log")).unwrap();
     sched
@@ -228,26 +241,77 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
         .find(|l| l.starts_with("weft-cosim eeprom"))
         .expect("result line");
     assert!(
-        line.contains("eeprom_write=true eeprom_read=true eeprom=aabbccdd"),
+        line.contains("eeprom_write=true eeprom_read=true eeprom=aabbccdd wp_kept=aabbccdd"),
         "{line}"
     );
     assert!(line.contains(" adc=8000 "), "{line}");
+    assert!(line.contains(" adc_irq=16000 "), "{line}");
 
+    let uses = bus_uses(&sched.trace(), "renode");
+    assert!(uses.len() >= 8, "{uses:?}");
     // The firmware's 6 ms delay between the EEPROM write and the read-back happened in Renode's
     // virtual time and shows on the hub clock.
-    let uses = bus_uses(&sched.trace(), "renode");
-    assert!(uses.len() >= 4, "{uses:?}");
     // Address 2 bytes and data 4 bytes at 100 kHz: 10 + 6 * 9 + 1 = 65 bit periods.
     let write_end = uses[0] + 650_000;
     assert!(uses[1] >= write_end + 6_000_000, "{uses:?}");
     assert!(uses[1] < write_end + 6_100_000, "{uses:?}");
-    // The ADC conversion (128 SPS, up to 10 % slow: at most 8.6 ms) is polled over the bus:
-    // the polls span the conversion time on the hub clock.
-    let polls = &uses[2..];
-    let span = polls.last().unwrap() - polls.first().unwrap();
+
+    // PB0 drove WP high around the protected write (uses[2]) and low again by the read-back.
+    let wp = sched.with_board(|b| {
+        b.edges_of("EEPROM_WP")
+            .iter()
+            .map(|e| (e.at.as_nanos(), e.state))
+            .collect::<Vec<_>>()
+    });
+    let high = wp
+        .iter()
+        .position(|e| e.1 == NetState::High)
+        .expect("WP high");
+    assert!(wp[high].0 < uses[2], "{wp:?} {uses:?}");
+    assert!(
+        wp[high + 1..]
+            .first()
+            .is_some_and(|&(at, s)| s == NetState::Low && at > uses[2] && at <= uses[3]),
+        "{wp:?} {uses:?}"
+    );
+
+    // The polled conversion (128 SPS, up to 10 % slow: at most 8.6 ms): the driver's first read
+    // checks and starts it (uses[4], uses[5]), each further one checks once, the last finds it done.
+    let polls: usize = field(line, "polls").parse().unwrap();
+    let span = uses[polls + 5] - uses[5];
     assert!(
         (7_000_000..=9_500_000).contains(&span),
-        "{span} ns over {} uses",
-        polls.len()
+        "{span} ns, {polls} polls"
     );
+
+    // Interrupt-driven: the firmware sleeps until ALERT/RDY falls. Renode synced at each
+    // conversion's end, which the hub named, so the pin fell then and the firmware's next bus use
+    // follows within the interrupt latency.
+    let alerts: usize = field(line, "alerts").parse().unwrap();
+    let fell = sched.with_board(|b| {
+        b.edges_of("ALERT")
+            .iter()
+            .filter(|e| e.state == NetState::Low)
+            .map(|e| e.at.as_nanos())
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        fell.len() >= alerts && alerts >= 1,
+        "{fell:?}, {alerts} interrupts"
+    );
+    for &at in &fell[fell.len() - alerts..] {
+        let next = uses
+            .iter()
+            .find(|&&u| u >= at)
+            .expect("a bus use after ALERT");
+        println!("ALERT fell at {at} ns; the firmware used the bus at {next} ns");
+        assert!(next - at < 20_000, "{} ns from ALERT to the bus", next - at);
+    }
+}
+
+/// The value of `name=` in the firmware's result line.
+fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {name} in {line}"))
 }

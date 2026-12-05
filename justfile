@@ -62,7 +62,7 @@ requirements:
 ci: fmt-check clippy test deny licenses typos doc requirements
 
 # Co-simulation with Renode, inside `nix develop .#cosim`: firmware on an emulated STM32F746 (off-the-shelf
-# drivers) against the chip models, joined through cosim/renode/WeftHubI2C.cs (weft-design docs/23 §9).
+# drivers) against the chip models, joined through cosim/renode/WeftHub.cs (weft-design docs/23 §9).
 cosim:
     cd cosim/renode/firmware && cargo fmt --check && cargo clippy --locked --release -- -D warnings && cargo build --locked --release
     cargo test --locked --test renode -- --ignored --nocapture

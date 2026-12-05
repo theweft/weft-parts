@@ -708,6 +708,11 @@ impl Cx {
         (edges.get(seen..).unwrap_or_default().to_vec(), edges.len())
     }
 
+    /// When the board's models next change state on their own, without synchronising.
+    pub(crate) fn next_model_event(&self) -> Option<SimTime> {
+        self.shared.lock().board.next_event()
+    }
+
     /// The full name of net `label`, without synchronising.
     pub(crate) fn net_full_name(&self, label: &str) -> Option<String> {
         self.shared.lock().board.net_name(label).map(str::to_owned)

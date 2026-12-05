@@ -15,11 +15,11 @@
 //! | Request | Reply |
 //! |---|---|
 //! | `hello 1 <name>` | `hello 1 <now> <quantum>` |
-//! | `sync <t>` | `ok <t>` |
+//! | `sync <t>` | `ok <t> <next>\|-` |
 //! | `i2c <t> <bus> <addr> <op>...`, op `w<hex>` or `r<count>` | `ok <end> <hex per read>...` or `nack <end>` |
 //! | `drive <t> <net> high\|low\|released` | `ok <t>` |
 //! | `net <t> <net>` | `ok <t> high\|low\|floating\|contention\|none` |
-//! | `watch <t> <net>` | `ok <t>` |
+//! | `watch <t> <net>` | `ok <t> <full name> high\|low\|floating\|contention` |
 //! | `wait <t> <net> rising\|falling\|any [<timeout>]` | `edge <at>` or `timeout <at>` |
 //! | `bye <t>` | `ok <t>`, and the initiator ends |
 //!
@@ -29,6 +29,12 @@
 //! simulator's time reaches it, so the simulator never hears of its own future. Anything else (bad syntax, time going backwards, an unknown
 //! net or bus, the stream closing before `bye`) is answered with `err <message>` where possible
 //! and stops the run with [`RunError::External`](super::RunError::External).
+//!
+//! `next` in the reply to `sync` is when the board's models next change state on their own (an
+//! ADC conversion ending, for example), `-` if never. Until then only initiators change nets, so
+//! an external simulator that syncs at `next` (and at its own pace for other initiators) hears of
+//! a model's edge at the edge's own time. `watch` answers with the net's full name, which event
+//! lines use, and its state now.
 //!
 //! The external simulator's lookahead is how far it runs between requests: with quantum `q` it
 //! sees another party's edges up to `q` late (docs/23 §3.4), and it decides how often to `sync`.
@@ -141,7 +147,11 @@ impl Session<'_> {
         match words.as_slice() {
             ["sync", t] => {
                 let t = self.advance(t)?;
-                self.reply(&format!("ok {}", t.as_nanos()));
+                let next = self
+                    .cx
+                    .next_model_event()
+                    .map_or_else(|| "-".to_owned(), |n| n.as_nanos().to_string());
+                self.reply(&format!("ok {} {next}", t.as_nanos()));
             }
             ["i2c", t, bus, addr, ops @ ..] => self.i2c(t, bus, addr, ops)?,
             ["drive", t, net, level] => {
@@ -177,9 +187,10 @@ impl Session<'_> {
                     );
                     // Edges made since the last reply but at or before `t` are older than the
                     // watch; the next pull starts after them for this net.
-                    self.watched.insert(name, (t, now_seen));
+                    self.watched.insert(name.clone(), (t, now_seen));
                 }
-                self.reply(&format!("ok {}", t.as_nanos()));
+                let state = self.cx.net(net).map_or("none", state_word);
+                self.reply(&format!("ok {} {name} {state}", t.as_nanos()));
             }
             ["wait", t, net, dir, timeout @ ..] => {
                 let dir = match *dir {

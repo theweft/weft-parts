@@ -160,10 +160,12 @@ blocking closures (`spawn`), each with its own local time, one at a time; model 
 initiators at equal times; a quantum for temporal decoupling; waits on net edges.
 
 Another simulator joins as an external initiator (`spawn_external`) over any byte stream with a
-small text protocol (`sim::external`): QEMU, Renode or a script. `cosim/renode` has a Renode
-peripheral that forwards an emulated I2C controller to the hub, and STM32F746 firmware that drives
-the HAT's EEPROM and ADC models through the `eeprom24x` and `ads1x1x` crates; `just cosim` (in
-`nix develop .#cosim`, Linux) builds it and checks the results and the timing on the hub's clock.
+small text protocol (`sim::external`): QEMU, Renode or a script. `cosim/renode` has Renode
+peripherals that forward an emulated I2C controller to the hub and join MCU pins to the board's
+nets, and STM32F746 firmware that drives the HAT's EEPROM and ADC models through the `eeprom24x`
+and `ads1x1x` crates, write-protects the EEPROM from a pin and sleeps until the ADC's ALERT/RDY
+interrupts; `just cosim` (in `nix develop .#cosim`, Linux) builds it and checks the results and the
+timing on the hub's clock.
 
 ## Adding a chip
 

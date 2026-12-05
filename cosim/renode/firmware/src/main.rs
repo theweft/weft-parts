@@ -3,17 +3,19 @@
 
 //! Firmware for the Renode co-simulation test (weft-design docs/23 §9): an STM32F746 talks to
 //! the HAT's EEPROM and ADC, which live in weft-parts behind the hub, through off-the-shelf
-//! drivers (`eeprom24x`, `ads1x1x`) on a small driver for the STM32 I2C controller. Results go
-//! to USART1 as one line, then `done`.
+//! drivers (`eeprom24x`, `ads1x1x`) on a small driver for the STM32 I2C controller. PB0 drives
+//! the EEPROM's write protect; the ADC's ALERT/RDY reaches PA0 and interrupts through EXTI0.
+//! Results go to USART1 as one line, then `done`.
 #![no_std]
 #![no_main]
 
 use core::fmt::Write as _;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-use ads1x1x::{Ads1x1x, TargetAddr, channel};
+use ads1x1x::{Ads1x1x, ComparatorQueue, TargetAddr, channel};
 use cortex_m::delay::Delay;
-use cortex_m_rt::entry;
+use cortex_m_rt::{entry, exception};
 use eeprom24x::{Eeprom24x, SlaveAddr};
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
 
@@ -32,6 +34,59 @@ mod reg {
     pub const USART_CR1: usize = 0x00;
     pub const USART_ISR: usize = 0x1c;
     pub const USART_TDR: usize = 0x28;
+    pub const GPIOB: usize = 0x4002_0400;
+    pub const GPIO_MODER: usize = 0x00;
+    pub const GPIO_BSRR: usize = 0x18;
+    pub const EXTI: usize = 0x4001_3c00;
+    pub const EXTI_IMR: usize = 0x00;
+    pub const EXTI_FTSR: usize = 0x0c;
+    pub const EXTI_PR: usize = 0x14;
+    pub const NVIC_ISER0: usize = 0xe000_e100;
+}
+
+/// EXTI line 0's interrupt number; SYSCFG maps line 0 to PA0 from reset.
+const EXTI0_IRQ: i16 = 6;
+
+/// EXTI0 interrupts taken.
+static ALERTS: AtomicU32 = AtomicU32::new(0);
+
+/// Drives PB0 (the EEPROM's WP) as a push-pull output.
+fn write_protect(on: bool) {
+    let moder = rd(reg::GPIOB + reg::GPIO_MODER);
+    wr(reg::GPIOB + reg::GPIO_MODER, (moder & !0b11) | 0b01);
+    wr(reg::GPIOB + reg::GPIO_BSRR, if on { 1 } else { 1 << 16 });
+}
+
+/// Clears a pending EXTI0 and unmasks it on falling edges (ALERT/RDY is active low).
+fn arm_alert() {
+    wr(reg::EXTI + reg::EXTI_PR, 1);
+    wr(reg::EXTI + reg::EXTI_FTSR, 1);
+    wr(reg::EXTI + reg::EXTI_IMR, 1);
+    wr(reg::NVIC_ISER0, 1 << EXTI0_IRQ);
+}
+
+/// Sleeps until the next ALERT interrupt.
+fn wait_alert(seen: u32) {
+    loop {
+        cortex_m::interrupt::disable();
+        if ALERTS.load(Ordering::Relaxed) != seen {
+            // SAFETY: interrupts were enabled before.
+            unsafe { cortex_m::interrupt::enable() };
+            return;
+        }
+        // Wakes on the pending interrupt even with interrupts masked; it runs once they are on.
+        cortex_m::asm::wfi();
+        // SAFETY: interrupts were enabled before.
+        unsafe { cortex_m::interrupt::enable() };
+    }
+}
+
+#[exception]
+unsafe fn DefaultHandler(irqn: i16) {
+    if irqn == EXTI0_IRQ {
+        wr(reg::EXTI + reg::EXTI_PR, 1);
+        ALERTS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn rd(addr: usize) -> u32 {
@@ -127,6 +182,14 @@ impl I2c for StmI2c {
     }
 }
 
+struct Hex([u8; 4]);
+
+impl core::fmt::Display for Hex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 struct Uart;
 
 impl Uart {
@@ -161,6 +224,13 @@ fn main() -> ! {
     delay.delay_ms(6);
     let mut back = [0; 4];
     let read = eeprom.read_data(0x40, &mut back).is_ok();
+    // With WP high the EEPROM acknowledges a write but keeps its data.
+    write_protect(true);
+    let _ = eeprom.write_page(0x40, &[0x11, 0x22, 0x33, 0x44]);
+    delay.delay_ms(6);
+    write_protect(false);
+    let mut kept = [0; 4];
+    let _ = eeprom.read_data(0x40, &mut kept);
 
     let mut adc = Ads1x1x::new_ads1115(&mut i2c, TargetAddr::default());
     let mut polls = 0u32;
@@ -172,14 +242,35 @@ fn main() -> ! {
         }
     };
 
+    // Conversion ready on ALERT/RDY. ads1x1x 0.3.0 enables the comparator queue in
+    // use_alert_rdy_pin_as_ready only when it is on already, so from power-up the pin stays
+    // high-impedance (ads1x1x-rs issue #36): turn the queue on first. Each of these config writes
+    // repeats the start bit, so a conversion may be running when the A1 read begins: read, and
+    // while the driver would block, sleep until ALERT/RDY falls.
+    let ready = adc.set_comparator_queue(ComparatorQueue::One).is_ok()
+        && adc.use_alert_rdy_pin_as_ready().is_ok();
+    arm_alert();
+    let irq_value = ready
+        .then(|| {
+            loop {
+                let seen = ALERTS.load(Ordering::Relaxed);
+                match adc.read(channel::SingleA1) {
+                    Ok(v) => break Some(v),
+                    Err(nb::Error::WouldBlock) => wait_alert(seen),
+                    Err(nb::Error::Other(_)) => break None,
+                }
+            }
+        })
+        .flatten();
+
     let _ = writeln!(
         uart,
-        "weft-cosim eeprom_write={write} eeprom_read={read} eeprom={:02x}{:02x}{:02x}{:02x} adc={} polls={polls}",
-        back[0],
-        back[1],
-        back[2],
-        back[3],
+        "weft-cosim eeprom_write={write} eeprom_read={read} eeprom={} wp_kept={} adc={} polls={polls} adc_irq={} alerts={}",
+        Hex(back),
+        Hex(kept),
         value.unwrap_or(i16::MIN),
+        irq_value.unwrap_or(i16::MIN),
+        ALERTS.load(Ordering::Relaxed),
     );
     let _ = writeln!(uart, "weft-cosim done");
     loop {
