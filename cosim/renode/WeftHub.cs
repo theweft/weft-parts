@@ -29,9 +29,10 @@
 //
 // Time: every request carries the CPU's exact virtual time (the CPU is synchronised first). After
 // a transfer the CPU skips the bus time the hub reports, so firmware delays and polling see real
-// I2C durations. With input nets, a timer syncs with the hub at the next model event the hub
-// names (an ADC conversion ending, say), so such edges reach the pin at their own time, and at
-// least every syncPeriod nanoseconds for edges other initiators make.
+// I2C durations. With input nets, a timer syncs with the hub at the next change the hub names: a
+// model changing state on its own (an ADC conversion ending) or another initiator resuming. So
+// every edge reaches the pin at its own time. syncPeriod (100 µs) is the longest wait between
+// syncs; it matters only when the hub runs with a quantum.
 //
 // Limits: Renode's II2CPeripheral cannot refuse a byte, so a NACK from the hub is logged and reads
 // return 0xff (an idle, pulled-up bus); write/read boundaries are those of the controller model
@@ -176,7 +177,10 @@ namespace Antmicro.Renode.Peripherals.Weft
             }
             driven = value;
             var level = value ? (mode == "pushpull" ? "high" : "released") : "low";
-            link.Request($"drive {link.Time(link.Now())} {net} {level}");
+            var now = link.Now();
+            link.Request($"drive {link.Time(now)} {net} {level}");
+            // Another initiator may react at this very time.
+            link.Changed(now);
         }
 
         /// A level from the hub: high, low, floating or contention. An undefined level keeps the pin.
@@ -289,9 +293,16 @@ namespace Antmicro.Renode.Peripherals.Weft
             {
                 baseCpu.SkipTime(TimeInterval.FromNanoseconds(end - start));
             }
+            Changed(start);
+        }
+
+        /// This simulator changed the board at Renode's time `now`: with input nets, sync at once,
+        /// so reactions at the same time and the new next change are known.
+        public void Changed(ulong now)
+        {
             if(timer != null)
             {
-                Sync(start);
+                Sync(now);
             }
         }
 
@@ -322,9 +333,11 @@ namespace Antmicro.Renode.Peripherals.Weft
             }
             var at = ulong.Parse(reply[1]);
             var wait = syncPeriod;
-            if(ulong.TryParse(reply[2], out var next) && next > at)
+            // At `next` something else can change a net: a model or another initiator. Before
+            // `at` only with a hub quantum, which makes this simulator hear of changes late anyway.
+            if(ulong.TryParse(reply[2], out var next) && next >= at)
             {
-                wait = Math.Min(wait, next - at);
+                wait = Math.Min(wait, Math.Max(1, next - at));
             }
             // The hub is at `at`, which can lie ahead of Renode by the bus time the CPU still skips.
             var limit = Math.Max(1, at + wait - now);

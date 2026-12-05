@@ -215,6 +215,82 @@ fn sync_names_the_next_model_event() {
     assert!(fake.join().unwrap().starts_with("ok "));
 }
 
+/// `next` covers other initiators: syncing at each `next` hears of their edges at the edges' own
+/// times, with nothing in between to poll.
+/// @relation(PRT-017, scope=function)
+#[test]
+fn sync_names_other_initiators_next_change() {
+    let mut sched = scheduler();
+    pulse_alert(&mut sched);
+    let fake = external(&mut sched, "mcu", |mut sim| {
+        sim.reply("hello 1 mcu");
+        let reply = sim.reply("watch 0 ALERT");
+        let alert = reply.split(' ').nth(2).unwrap().to_owned();
+        let mut transcript = Vec::new();
+        let mut t = 0;
+        loop {
+            let (events, reply) = sim.ask(&format!("sync {t}"));
+            transcript.extend(events);
+            let next = reply.split(' ').nth(2).unwrap().to_owned();
+            transcript.push(reply);
+            let Ok(next) = next.parse() else { break };
+            t = next;
+        }
+        sim.reply(&format!("bye {t}"));
+        (alert, transcript)
+    });
+    sched.run_until(ms(20)).unwrap();
+    let (alert, transcript) = fake.join().unwrap();
+    assert_eq!(
+        transcript,
+        [
+            format!("ok 0 {}", 5 * MS),
+            format!("event {} {alert} low", 5 * MS),
+            format!("ok {} {}", 5 * MS, 6 * MS),
+            format!("event {} {alert} high", 6 * MS),
+            format!("ok {} -", 6 * MS),
+        ]
+    );
+}
+
+/// A reaction at the very time of the external simulator's own drive comes with the next `sync`
+/// at that time, and `next` says to sync then.
+/// @relation(PRT-017, scope=function)
+#[test]
+fn reactions_at_the_same_time_come_with_a_sync_then() {
+    let mut sched = scheduler();
+    sched
+        .spawn("echo", |cx| {
+            let edge = cx
+                .wait_edge("RDY", EdgeDir::Falling, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(edge, cx.now());
+            cx.drive("ALERT", Drive::Low);
+        })
+        .unwrap();
+    let fake = external(&mut sched, "mcu", |mut sim| {
+        sim.reply("hello 1 mcu");
+        let alert = sim
+            .reply("watch 0 ALERT")
+            .split(' ')
+            .nth(2)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            sim.reply(&format!("drive {MS} RDY low")),
+            format!("ok {MS}")
+        );
+        let (events, reply) = sim.ask(&format!("sync {MS}"));
+        sim.reply(&format!("bye {MS}"));
+        (alert, events, reply)
+    });
+    sched.run_until(ms(20)).unwrap();
+    let (alert, events, reply) = fake.join().unwrap();
+    assert_eq!(events, [format!("event {MS} {alert} low")]);
+    assert_eq!(reply, format!("ok {MS} -"));
+}
+
 /// An in-process initiator pulls ALERT low at 5 ms and releases it at 6 ms.
 fn pulse_alert(sched: &mut Scheduler) {
     sched
@@ -299,7 +375,8 @@ fn with_a_quantum_edges_arrive_late_but_in_order() {
         [
             format!("hello 1 0 {}", 8 * MS),
             format!("ok 0 {alert} high"),
-            format!("ok {} -", 7 * MS),
+            // Ahead by the quantum: the probe has not run yet, so changes can come from 0 on.
+            format!("ok {} 0", 7 * MS),
             format!("event {} {alert} low", 5 * MS),
             format!("event {} {alert} high", 6 * MS),
             format!("ok {} -", 10 * MS),

@@ -708,9 +708,29 @@ impl Cx {
         (edges.get(seen..).unwrap_or_default().to_vec(), edges.len())
     }
 
-    /// When the board's models next change state on their own, without synchronising.
-    pub(crate) fn next_model_event(&self) -> Option<SimTime> {
-        self.shared.lock().board.next_event()
+    /// The earliest time anything else can change the board: a model changing state on its own,
+    /// or another initiator resuming (after a delay, or at a wait's timeout). Initiators waiting
+    /// for an edge without a timeout resume only after such a change. Without synchronising.
+    pub(crate) fn next_change(&self) -> Option<SimTime> {
+        let st = self.shared.lock();
+        let model = st.board.next_event();
+        let other = st
+            .queue
+            .iter()
+            .find(|&(_, &id)| id != self.id)
+            .map(|((at, _), _)| *at);
+        model.into_iter().chain(other).min()
+    }
+
+    /// With quantum zero: lets the initiators and model events due at this initiator's local time
+    /// run first, so their changes at this very time are on the board.
+    pub(crate) fn yield_at_now(&self) {
+        let mut st = self.shared.lock();
+        if st.quantum.is_zero() {
+            let local = st.inits[self.id].local;
+            st.enqueue(self.id, local);
+            drop(self.yield_now(st));
+        }
     }
 
     /// The full name of net `label`, without synchronising.

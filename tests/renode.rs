@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use weft_parts::Library;
 use weft_parts::board::{Rails, kicad};
-use weft_parts::sim::{Ads1115, NetState, Scheduler, SimTime, TraceEntry};
+use weft_parts::sim::{Ads1115, Drive, NetState, Scheduler, SimTime, TraceEntry};
 
 fn firmware() -> PathBuf {
     std::env::var_os("WEFT_COSIM_FIRMWARE").map_or_else(
@@ -209,15 +209,7 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
         .port();
     let mut renode = start_renode(&work, &script, monitor);
 
-    let board = kicad::parse(include_str!("fixtures/hat.net"), &[]).unwrap();
-    let library = Library::builtin().unwrap();
-    let rails = Rails::from_parts(&board, &library);
-    let mut sched = Scheduler::new(&board, &library, &rails).unwrap();
-    sched.with_board(|b| {
-        let adc = b.chip_mut::<Ads1115>("U1").unwrap();
-        adc.set_input(0, 0.5);
-        adc.set_input(1, 1.0);
-    });
+    let mut sched = scheduler();
     let stream = accept(&listener, &mut renode, &work);
     let log = std::fs::File::create(work.join("session.log")).unwrap();
     sched
@@ -256,6 +248,35 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
     assert!(uses[1] >= write_end + 6_000_000, "{uses:?}");
     assert!(uses[1] < write_end + 6_100_000, "{uses:?}");
 
+    check_pins(&mut sched, &uses, line, &work);
+}
+
+/// The HAT with the ADC's inputs at 0.5 V (A0) and 1.0 V (A1), and another initiator next to
+/// Renode: a pulse on ALERT before the firmware arms its interrupt, which Renode hears of at the
+/// pulse's own times through the hub's next change.
+fn scheduler() -> Scheduler {
+    let board = kicad::parse(include_str!("fixtures/hat.net"), &[]).unwrap();
+    let library = Library::builtin().unwrap();
+    let rails = Rails::from_parts(&board, &library);
+    let mut sched = Scheduler::new(&board, &library, &rails).unwrap();
+    sched.with_board(|b| {
+        let adc = b.chip_mut::<Ads1115>("U1").unwrap();
+        adc.set_input(0, 0.5);
+        adc.set_input(1, 1.0);
+    });
+    sched
+        .spawn("probe", |cx| {
+            cx.delay(Duration::from_micros(8400));
+            cx.drive("ALERT", Drive::Low);
+            cx.delay(Duration::from_micros(100));
+            cx.drive("ALERT", Drive::Released);
+        })
+        .unwrap();
+    sched
+}
+
+/// The pins: WP driven from PB0, the probe's pulse heard in time, and the interrupt-driven read.
+fn check_pins(sched: &mut Scheduler, uses: &[u64], line: &str, work: &Path) {
     // PB0 drove WP high around the protected write (uses[2]) and low again by the read-back.
     let wp = sched.with_board(|b| {
         b.edges_of("EEPROM_WP")
@@ -274,6 +295,13 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
             .is_some_and(|&(at, s)| s == NetState::Low && at > uses[2] && at <= uses[3]),
         "{wp:?} {uses:?}"
     );
+
+    // The probe's pulse reached Renode at its own times: Renode synced exactly then.
+    let session = std::fs::read_to_string(work.join("session.log")).unwrap();
+    for (at, state) in [(8_400_000, "low"), (8_500_000, "high")] {
+        let event = format!("sync {at}\n  <- event {at} /ALERT {state}\n");
+        assert!(session.contains(&event), "no {event:?} in the session");
+    }
 
     // The polled conversion (128 SPS, up to 10 % slow: at most 8.6 ms): the driver's first read
     // checks and starts it (uses[4], uses[5]), each further one checks once, the last finds it done.

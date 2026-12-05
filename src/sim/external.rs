@@ -30,11 +30,14 @@
 //! net or bus, the stream closing before `bye`) is answered with `err <message>` where possible
 //! and stops the run with [`RunError::External`](super::RunError::External).
 //!
-//! `next` in the reply to `sync` is when the board's models next change state on their own (an
-//! ADC conversion ending, for example), `-` if never. Until then only initiators change nets, so
-//! an external simulator that syncs at `next` (and at its own pace for other initiators) hears of
-//! a model's edge at the edge's own time. `watch` answers with the net's full name, which event
-//! lines use, and its state now.
+//! `next` in the reply to `sync` is the earliest time anything else can change a net: a model
+//! changing state on its own (an ADC conversion ending) or another initiator resuming; `-` if
+//! nothing is due. With quantum zero a `sync` also lets the initiators due at `t` run first, so a
+//! reaction at `t` to the external simulator's own drive is in the reply. An external simulator
+//! that syncs at every `next` hears of every edge at the edge's own time, without polling. With a
+//! quantum, `next` can lie before `t`: the simulator runs ahead and hears of changes late
+//! (weft-design docs/23 §3.4). `watch` answers with the net's full name, which event lines use,
+//! and its state now.
 //!
 //! The external simulator's lookahead is how far it runs between requests: with quantum `q` it
 //! sees another party's edges up to `q` late (docs/23 §3.4), and it decides how often to `sync`.
@@ -147,9 +150,10 @@ impl Session<'_> {
         match words.as_slice() {
             ["sync", t] => {
                 let t = self.advance(t)?;
+                self.cx.yield_at_now();
                 let next = self
                     .cx
-                    .next_model_event()
+                    .next_change()
                     .map_or_else(|| "-".to_owned(), |n| n.as_nanos().to_string());
                 self.reply(&format!("ok {} {next}", t.as_nanos()));
             }
