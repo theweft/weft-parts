@@ -1,0 +1,24 @@
+[package]
+name = "weft-cosim-firmware"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "STM32F746 firmware for the Renode co-simulation test: off-the-shelf drivers against weft-parts' chip models."
+
+# Its own workspace: a thumbv7em target, not part of weft-parts' build.
+[workspace]
+
+[dependencies]
+ads1x1x = "=0.3.0"
+cortex-m = "=0.7.7"
+cortex-m-rt = "=0.7.5"
+eeprom24x = "=0.7.2"
+embedded-hal = "=1.0.0"
+nb = "=1.1.0"
+
+[profile.release]
+opt-level = "s"
+debug = true
+codegen-units = 1
+lto = true

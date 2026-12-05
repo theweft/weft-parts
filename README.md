@@ -152,6 +152,19 @@ Nets are named by label (`SDA` finds KiCad's `/SDA`). `kicad::parse` takes the p
 the first non-empty field among those given (default: `MPN` and common variants); `just
 kicad-real` checks the importer against the official CM5 IO Board export.
 
+## Scheduler and co-simulation
+
+`sim::Scheduler` runs several initiators next to a board's models in one deterministic, loosely
+timed simulation (weft-design docs/23): test benches and unchanged embedded-hal drivers as
+blocking closures (`spawn`), each with its own local time, one at a time; model events before
+initiators at equal times; a quantum for temporal decoupling; waits on net edges.
+
+Another simulator joins as an external initiator (`spawn_external`) over any byte stream with a
+small text protocol (`sim::external`): QEMU, Renode or a script. `cosim/renode` has a Renode
+peripheral that forwards an emulated I2C controller to the hub, and STM32F746 firmware that drives
+the HAT's EEPROM and ADC models through the `eeprom24x` and `ads1x1x` crates; `just cosim` (in
+`nix develop .#cosim`, Linux) builds it and checks the results and the timing on the hub's clock.
+
 ## Adding a chip
 
 1. Add `chips/<vendor>/<chip>.toml` from the datasheet and list it in `src/library.rs`.

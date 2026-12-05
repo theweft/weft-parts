@@ -44,6 +44,14 @@
             pkgs.strictdoc
           ];
         };
+        # Co-simulation with Renode (cosim/renode): the firmware's toolchain (thumbv7em) and Renode.
+        cosim = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.fromRustupToolchainFile ./cosim/renode/firmware/rust-toolchain.toml)
+            pkgs.just
+            pkgs.renode
+          ];
+        };
       });
     };
 }

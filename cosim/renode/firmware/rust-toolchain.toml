@@ -1,0 +1,6 @@
+# Same toolchain as weft-parts, plus the Cortex-M7 target.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["thumbv7em-none-eabihf"]

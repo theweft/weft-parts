@@ -19,3 +19,13 @@ jobs:
       - uses: cachix/install-nix-action@v31
       # Same pinned environment as local development.
       - run: nix develop --command just ci
+
+  # Renode co-simulation (Linux): firmware on an emulated STM32F746 against the chip models.
+  cosim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop .#cosim --command just cosim

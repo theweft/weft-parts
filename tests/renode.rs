@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: 2026 The weft authors
+// SPDX-License-Identifier: MIT
+
+//! Co-simulation with Renode (weft-design docs/23 §9): an emulated STM32F746 runs firmware with
+//! off-the-shelf drivers (cosim/renode/firmware) against the HAT's EEPROM and ADC models, joined
+//! as an external initiator through cosim/renode/WeftHubI2C.cs.
+//!
+//! Needs Renode and the firmware: `just cosim` (in `nix develop .#cosim`).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    missing_docs
+)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use weft_parts::Library;
+use weft_parts::board::{Rails, kicad};
+use weft_parts::sim::{Ads1115, Scheduler, SimTime, TraceEntry};
+
+fn firmware() -> PathBuf {
+    std::env::var_os("WEFT_COSIM_FIRMWARE").map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "cosim/renode/firmware/target/thumbv7em-none-eabihf/release/weft-cosim-firmware",
+            )
+        },
+        PathBuf::from,
+    )
+}
+
+/// The times (ns) at which the trace shows `who` using the bus.
+fn bus_uses(trace: &[TraceEntry], who: &str) -> Vec<u64> {
+    let what = format!("{who} uses SDA");
+    trace
+        .iter()
+        .filter(|e| e.what == what)
+        .map(|e| e.at.as_nanos())
+        .collect()
+}
+
+/// The socket, with both directions copied to a session log.
+struct Logged {
+    stream: TcpStream,
+    log: std::fs::File,
+}
+
+impl Read for Logged {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        self.log.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+
+impl Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.stream.write(buf)?;
+        for line in String::from_utf8_lossy(&buf[..n]).lines() {
+            writeln!(self.log, "  <- {line}")?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// Writes the platform (the STM32F746 plus a hub peripheral per chip address) and the Renode
+/// script; returns the script and the UART output file.
+fn write_scripts(work: &Path, elf: &Path, port: u16) -> (PathBuf, PathBuf) {
+    let peripheral = Path::new(env!("CARGO_MANIFEST_DIR")).join("cosim/renode/WeftHubI2C.cs");
+    let repl = work.join("hub.repl");
+    std::fs::write(
+        &repl,
+        format!(
+            "using \"platforms/cpus/stm32f746.repl\"\n\n\
+             adc: Weft.WeftHubI2C @ i2c1 0x48\n    port: {port}\n    address: 0x48\n\n\
+             eeprom: Weft.WeftHubI2C @ i2c1 0x50\n    port: {port}\n    address: 0x50\n"
+        ),
+    )
+    .unwrap();
+    let uart = work.join("uart.txt");
+    let script = work.join("cosim.resc");
+    std::fs::write(
+        &script,
+        format!(
+            "include @{peripheral}\n\
+             mach create \"stm32f746\"\n\
+             machine LoadPlatformDescription @{repl}\n\
+             usart1 CreateFileBackend @{uart} true\n\
+             sysbus LoadELF @{elf}\n\
+             start\n",
+            peripheral = peripheral.display(),
+            repl = repl.display(),
+            uart = uart.display(),
+            elf = elf.display(),
+        ),
+    )
+    .unwrap();
+    (script, uart)
+}
+
+/// Starts Renode headless, with its monitor on port `monitor`.
+fn start_renode(work: &Path, script: &Path, monitor: u16) -> Child {
+    let log = std::fs::File::create(work.join("renode.log")).unwrap();
+    Command::new("renode")
+        .args(["--disable-gui", "--plain", "--port", &monitor.to_string()])
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .expect("renode on PATH (nix develop .#cosim)")
+}
+
+/// Waits for the peripherals' connection to the hub.
+fn accept(listener: &TcpListener, renode: &mut Child, work: &Path) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let started = Instant::now();
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    started.elapsed() < Duration::from_secs(120),
+                    "Renode did not connect; see {}",
+                    work.join("renode.log").display()
+                );
+                assert!(renode.try_wait().unwrap().is_none(), "Renode exited early");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    stream
+}
+
+/// When the firmware prints "done", quits Renode through its monitor: Renode disposes the
+/// machine, and the peripheral ends the session with `bye`.
+fn quit_when_done(uart: PathBuf, monitor: u16) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(300) {
+            let text = std::fs::read_to_string(&uart).unwrap_or_default();
+            if text.contains("weft-cosim done") || text.contains("weft-cosim panic") {
+                if let Ok(mut m) = TcpStream::connect(("127.0.0.1", monitor)) {
+                    let _ = m.write_all(b"quit\n");
+                    let mut rest = Vec::new();
+                    let _ = m.read_to_end(&mut rest);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+/// Runs the scheduler until every initiator is done (Renode said `bye`), at most 10 s simulated.
+fn run_to_end(sched: &mut Scheduler) -> Result<(), String> {
+    let mut end = SimTime::ZERO;
+    while !sched.all_done() {
+        end += Duration::from_millis(100);
+        sched.run_until(end).map_err(|e| e.to_string())?;
+        if end >= SimTime::from_nanos(10_000_000_000) {
+            return Err("no end after 10 s simulated".into());
+        }
+    }
+    Ok(())
+}
+
+/// @relation(PRT-017, scope=function)
+#[test]
+#[ignore = "needs Renode and the firmware: just cosim"]
+fn renode_firmware_reads_the_eeprom_and_adc_models() {
+    let elf = firmware();
+    assert!(elf.exists(), "build the firmware first: {}", elf.display());
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weft-cosim");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (script, uart) = write_scripts(&work, &elf, listener.local_addr().unwrap().port());
+    let monitor = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut renode = start_renode(&work, &script, monitor);
+
+    let board = kicad::parse(include_str!("fixtures/hat.net"), &[]).unwrap();
+    let library = Library::builtin().unwrap();
+    let rails = Rails::from_parts(&board, &library);
+    let mut sched = Scheduler::new(&board, &library, &rails).unwrap();
+    sched.with_board(|b| b.chip_mut::<Ads1115>("U1").unwrap().set_input(0, 0.5));
+    let stream = accept(&listener, &mut renode, &work);
+    let log = std::fs::File::create(work.join("session.log")).unwrap();
+    sched
+        .spawn_external("renode", Logged { stream, log })
+        .unwrap();
+    let quitter = quit_when_done(uart.clone(), monitor);
+
+    let result = run_to_end(&mut sched);
+    if result.is_err() {
+        let _ = renode.kill();
+    }
+    let status = renode.wait().unwrap();
+    quitter.join().unwrap();
+    let output = std::fs::read_to_string(&uart).unwrap_or_default();
+    println!("UART: {output}");
+    result.unwrap_or_else(|e| panic!("{e}; see {}", work.display()));
+    assert!(status.success(), "Renode: {status}");
+
+    let line = output
+        .lines()
+        .find(|l| l.starts_with("weft-cosim eeprom"))
+        .expect("result line");
+    assert!(
+        line.contains("eeprom_write=true eeprom_read=true eeprom=aabbccdd"),
+        "{line}"
+    );
+    assert!(line.contains(" adc=8000 "), "{line}");
+
+    // The firmware's 6 ms delay between the EEPROM write and the read-back happened in Renode's
+    // virtual time and shows on the hub clock.
+    let uses = bus_uses(&sched.trace(), "renode");
+    assert!(uses.len() >= 4, "{uses:?}");
+    // Address 2 bytes and data 4 bytes at 100 kHz: 10 + 6 * 9 + 1 = 65 bit periods.
+    let write_end = uses[0] + 650_000;
+    assert!(uses[1] >= write_end + 6_000_000, "{uses:?}");
+    assert!(uses[1] < write_end + 6_100_000, "{uses:?}");
+    // The ADC conversion (128 SPS, up to 10 % slow: at most 8.6 ms) is polled over the bus:
+    // the polls span the conversion time on the hub clock.
+    let polls = &uses[2..];
+    let span = polls.last().unwrap() - polls.first().unwrap();
+    assert!(
+        (7_000_000..=9_500_000).contains(&span),
+        "{span} ns over {} uses",
+        polls.len()
+    );
+}

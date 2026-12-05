@@ -2,3 +2,4 @@
 /result
 /.direnv
 __pycache__/
+/cosim/renode/firmware/target
