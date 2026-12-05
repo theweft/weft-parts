@@ -759,6 +759,71 @@ impl Cx {
             bus: bus.to_owned(),
         }
     }
+
+    /// Runs an SPI transaction at this initiator's local time on the bus on SCK net `bus`, with
+    /// the chip selected by net `cs`; the local time then moves to its end.
+    ///
+    /// # Errors
+    /// When the bus or the chip-select net is unknown.
+    /// @relation(PRT-018, scope=function)
+    pub fn spi_transfer(
+        &self,
+        bus: &str,
+        cs: &str,
+        ops: &mut [super::SpiOp<'_>],
+    ) -> Result<(), super::NoTarget> {
+        self.spi_part(bus, cs, ops, false)
+    }
+
+    /// An SPI transaction that may leave its chip selected (see
+    /// [`SpiBus::transfer_part`](super::SpiBus::transfer_part)).
+    pub(crate) fn spi_part(
+        &self,
+        bus: &str,
+        cs: &str,
+        ops: &mut [super::SpiOp<'_>],
+        keep_selected: bool,
+    ) -> Result<(), super::NoTarget> {
+        let mut st = self.sync(self.shared.lock());
+        let local = st.inits[self.id].local;
+        st.clock.set(local);
+        let cs_net = st.board.net_name(cs).unwrap_or(cs).to_owned();
+        let Some(bus_ref) = st.board.spi_bus_mut(bus) else {
+            return Err(super::NoTarget(cs_net));
+        };
+        let result = bus_ref.transfer_part(&cs_net, ops, keep_selected);
+        let end = bus_ref.busy_until().max(local);
+        st.inits[self.id].local = end;
+        let what = format!("{} uses {bus}", st.inits[self.id].name);
+        st.log(local, what);
+        st.settle_at(end);
+        result
+    }
+
+    /// Whether SCK net `bus` has an SPI bus, without synchronising.
+    pub(crate) fn has_spi_bus(&self, bus: &str) -> bool {
+        self.shared.lock().board.spi_bus(bus).is_some()
+    }
+
+    /// An embedded-hal `SpiDevice`: the bus on SCK net `bus` with the chip selected by net `cs`.
+    #[cfg(feature = "embedded-hal")]
+    pub fn spi(&self, bus: &str, cs: &str) -> CxSpi {
+        CxSpi {
+            cx: self.clone(),
+            bus: bus.to_owned(),
+            cs: cs.to_owned(),
+        }
+    }
+}
+
+/// embedded-hal `SpiDevice` for an initiator ([`Cx::spi`]): each transaction selects the chip,
+/// runs at the initiator's local time and releases it.
+#[cfg(feature = "embedded-hal")]
+#[derive(Debug, Clone)]
+pub struct CxSpi {
+    cx: Cx,
+    bus: String,
+    cs: String,
 }
 
 /// embedded-hal `I2c` for an initiator ([`Cx::i2c`]): transfers run at the initiator's local
@@ -775,8 +840,10 @@ mod hal_impls {
     use embedded_hal::delay::DelayNs;
     use embedded_hal::i2c::{ErrorType, I2c, Operation, SevenBitAddress};
 
-    use super::{Cx, CxI2c};
-    use crate::sim::{HalNack, Nacked};
+    use embedded_hal::spi::{self, SpiDevice};
+
+    use super::{Cx, CxI2c, CxSpi};
+    use crate::sim::{HalNack, Nacked, NoTarget, SpiOp};
 
     impl DelayNs for Cx {
         /// @relation(PRT-014, scope=function)
@@ -799,6 +866,38 @@ mod hal_impls {
             self.cx
                 .on_bus(&self.bus, |bus| bus.transaction(address, operations))
                 .unwrap_or(Err(HalNack(Nacked::Address)))
+        }
+    }
+
+    impl spi::Error for NoTarget {
+        fn kind(&self) -> spi::ErrorKind {
+            spi::ErrorKind::ChipSelectFault
+        }
+    }
+
+    impl spi::ErrorType for CxSpi {
+        type Error = NoTarget;
+    }
+
+    impl SpiDevice for CxSpi {
+        /// @relation(PRT-018, scope=function)
+        fn transaction(
+            &mut self,
+            operations: &mut [spi::Operation<'_, u8>],
+        ) -> Result<(), NoTarget> {
+            let mut ops: Vec<SpiOp<'_>> = operations
+                .iter_mut()
+                .map(|op| match op {
+                    spi::Operation::Read(buffer) => SpiOp::Read(buffer),
+                    spi::Operation::Write(bytes) => SpiOp::Write(bytes),
+                    spi::Operation::Transfer(read, write) => SpiOp::Transfer(read, write),
+                    spi::Operation::TransferInPlace(buffer) => SpiOp::TransferInPlace(buffer),
+                    spi::Operation::DelayNs(ns) => {
+                        SpiOp::Delay(std::time::Duration::from_nanos(u64::from(*ns)))
+                    }
+                })
+                .collect();
+            self.cx.spi_transfer(&self.bus, &self.cs, &mut ops)
         }
     }
 }

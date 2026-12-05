@@ -2,3 +2,5 @@
 [default.extend-words]
 # Part number field names in KiCad projects (MFR_PN).
 PN = "PN"
+# Write enable latch, a status bit of SPI EEPROMs and flash.
+WEL = "WEL"

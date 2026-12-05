@@ -29,6 +29,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eeprom25aa02e48"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b7d92a85c7a0ea1f15b76131af56e4899f3098b717aca851f7a6115bb3bf8"
+dependencies = [
+ "embedded-hal",
+]
+
+[[package]]
 name = "embedded-hal"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -324,6 +333,7 @@ version = "0.0.2"
 dependencies = [
  "ads1x1x",
  "eeprom24x",
+ "eeprom25aa02e48",
  "embedded-hal",
  "embedded-storage",
  "mcp4728",

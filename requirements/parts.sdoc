@@ -300,4 +300,16 @@ RATIONALE: >>>
 QEMU with -icount and Renode run MCU and SoC firmware against the chip models; the CM5 twin hub is this scheduler with external initiators (weft-design docs/23 §9, docs/04).
 <<<
 
+[REQUIREMENT]
+UID: PRT-018
+STATUS: Active
+VERIFICATION: Test
+TITLE: SPI buses and models
+STATEMENT: >>>
+SPI chips shall be simulated at byte level on a bus per SCK net, each selected by its chip-select net and placed from the board's netlist. A transaction shall take 8 SCK periods per byte and may keep its chip selected across calls. Initiators shall reach SPI chips through embedded-hal SpiDevice, external initiators through an spi request. The 25-series EEPROM model shall implement the write enable latch, page writes, the write cycle with its status bit, block protection and sequential reads.
+<<<
+RATIONALE: >>>
+SPI is the second bus of the interface table (weft-design docs/21 §1); a 25-series EEPROM has an independent embedded-hal driver to check the model against, as the I2C chips do.
+<<<
+
 [[/SECTION]]

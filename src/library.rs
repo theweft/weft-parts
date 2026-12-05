@@ -16,6 +16,10 @@ pub const BUILTIN: &[(&str, &str)] = &[
         include_str!("../chips/eeprom/24c32.toml"),
     ),
     (
+        "chips/microchip/25aa02e48.toml",
+        include_str!("../chips/microchip/25aa02e48.toml"),
+    ),
+    (
         "chips/microchip/mcp4728.toml",
         include_str!("../chips/microchip/mcp4728.toml"),
     ),

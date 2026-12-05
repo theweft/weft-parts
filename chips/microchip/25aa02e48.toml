@@ -1,0 +1,26 @@
+# Microchip 25AA02E48: 2-Kbit SPI EEPROM (256 bytes, 16-byte pages) whose upper quarter is
+# write-protected and holds a factory EUI-48 node address at 0xFA. The common 25-series command
+# set (READ, WRITE, WREN, WRDI, RDSR, WRSR). The SOT-23-6 package has another pinout and no WP or
+# HOLD pins; it is not listed.
+name = "Microchip 25AA02E48"
+datasheet = "https://www.microchip.com/en-us/product/25AA02E48"
+bus = "spi"
+
+[[package]]
+name = "SOIC-8"
+mpn = ["25AA02E48-I/SN", "25AA02E48T-I/SN"]
+pins = { cs = "1", sdo = "2", wp = "3", gnd = "4", sdi = "5", sck = "6", hold = "7", vdd = "8" }
+
+[sim]
+model = "eeprom25"
+# eui48: an example value with Microchip's OUI 00:04:A3; every real part has its own.
+params = { size = 256, page = 16, write_cycle_us = 5000, protected_from = 0xc0, eui48 = 0x0004a3123456, eui48_at = 0xfa }
+covers = [
+  "READ, WRITE, WREN, WRDI, RDSR, WRSR with a one-byte address",
+  "write enable latch: set by WREN when chip select rises, cleared by WRDI and after a write",
+  "page writes buffered and wrapping within the 16-byte page, written when chip select rises",
+  "write cycle t_WC (5 ms maximum): only RDSR answered, WIP set",
+  "block protect bits BP1 and BP0, and the always protected upper quarter",
+  "sequential reads wrapping at the end of memory; the EUI-48 at 0xFA",
+]
+missing = ["WP and HOLD pins", "SPI mode (CPOL, CPHA) and SCK limits"]

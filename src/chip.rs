@@ -227,10 +227,17 @@ impl Chip {
                 ));
             }
         }
-        if let Some(sim) = &self.sim
-            && let Err(error) = crate::sim::build(sim)
-        {
-            out.push(error);
+        if let Some(sim) = &self.sim {
+            match crate::sim::build(sim) {
+                Ok(model) if model.bus() != self.bus => out.push(format!(
+                    "is an {} chip but its model `{}` is for {}",
+                    self.bus,
+                    sim.model,
+                    model.bus()
+                )),
+                Ok(_) => {}
+                Err(error) => out.push(error),
+            }
         }
         out
     }

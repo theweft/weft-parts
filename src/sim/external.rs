@@ -17,6 +17,7 @@
 //! | `hello 1 <name>` | `hello 1 <now> <quantum>` |
 //! | `sync <t>` | `ok <t> <next>\|-` |
 //! | `i2c <t> <bus> <addr> <op>...`, op `w<hex>` or `r<count>` | `ok <end> <hex per read>...` or `nack <end>` |
+//! | `spi <t> <bus> <cs> <op>... [+]`, op `w<hex>`, `r<count>`, `x<hex>` or `d<ns>` | `ok <end> <hex per r and x>...` |
 //! | `drive <t> <net> high\|low\|released` | `ok <t>` |
 //! | `net <t> <net>` | `ok <t> high\|low\|floating\|contention\|none` |
 //! | `watch <t> <net>` | `ok <t> <full name> high\|low\|floating\|contention` |
@@ -29,6 +30,12 @@
 //! simulator's time reaches it, so the simulator never hears of its own future. Anything else (bad syntax, time going backwards, an unknown
 //! net or bus, the stream closing before `bye`) is answered with `err <message>` where possible
 //! and stops the run with [`RunError::External`](super::RunError::External).
+//!
+//! `spi` runs a transaction on the bus on SCK net `bus` with the chip selected by net `cs`: `w`
+//! writes, `r` reads (sending 0x00), `x` sends and receives at once, `d` waits with the chip
+//! selected. A final `+` keeps the chip selected after the request, and the next `spi` request to
+//! it continues the transaction, so a simulator that only sees one byte at a time can send them
+//! one by one; a request without ops and without `+` just releases it.
 //!
 //! `next` in the reply to `sync` is the earliest time anything else can change a net: a model
 //! changing state on its own (an ADC conversion ending) or another initiator resuming; `-` if
@@ -47,7 +54,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::time::Duration;
 
 use super::sched::Cx;
-use super::{Drive, Edge, EdgeDir, Message, NetState, SimTime};
+use super::{Drive, Edge, EdgeDir, Message, NetState, SimTime, SpiOp};
 
 /// Protocol version spoken by this hub.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -158,6 +165,7 @@ impl Session<'_> {
                 self.reply(&format!("ok {} {next}", t.as_nanos()));
             }
             ["i2c", t, bus, addr, ops @ ..] => self.i2c(t, bus, addr, ops)?,
+            ["spi", t, bus, cs, ops @ ..] => self.spi(t, bus, cs, ops)?,
             ["drive", t, net, level] => {
                 let drive = match *level {
                     "high" => Drive::High,
@@ -225,6 +233,64 @@ impl Session<'_> {
             _ => return fail(format!("bad request: {line}")),
         }
         Ok(true)
+    }
+
+    fn spi(&mut self, t: &str, bus: &str, cs: &str, ops: &[&str]) -> Result<(), ExternalError> {
+        enum Op {
+            Write(Vec<u8>),
+            Read(Vec<u8>),
+            Exchange(Vec<u8>),
+            Delay(Duration),
+        }
+        let (ops, keep) = match ops {
+            [rest @ .., "+"] => (rest, true),
+            _ => (ops, false),
+        };
+        // Parsed before any time passes: a bad request changes nothing.
+        let mut parsed = Vec::new();
+        for op in ops {
+            parsed.push(if let Some(hex) = op.strip_prefix('w') {
+                Op::Write(from_hex(hex)?)
+            } else if let Some(count) = op.strip_prefix('r') {
+                let count = usize::try_from(number(count)?).or_else(|_| fail("read too long"))?;
+                Op::Read(vec![0; count])
+            } else if let Some(hex) = op.strip_prefix('x') {
+                Op::Exchange(from_hex(hex)?)
+            } else if let Some(ns) = op.strip_prefix('d') {
+                Op::Delay(Duration::from_nanos(number(ns)?))
+            } else {
+                return fail(format!("bad spi operation {op}"));
+            });
+        }
+        self.advance(t)?;
+        if !self.cx.has_spi_bus(bus) {
+            return fail(format!("no SPI bus {bus}"));
+        }
+        let mut spi_ops: Vec<SpiOp<'_>> = parsed
+            .iter_mut()
+            .map(|op| match op {
+                Op::Write(bytes) => SpiOp::Write(bytes),
+                Op::Read(buffer) => SpiOp::Read(buffer),
+                Op::Exchange(buffer) => SpiOp::TransferInPlace(buffer),
+                Op::Delay(d) => SpiOp::Delay(*d),
+            })
+            .collect();
+        let result = self.cx.spi_part(bus, cs, &mut spi_ops, keep);
+        drop(spi_ops);
+        if let Err(e) = result {
+            return fail(e.to_string());
+        }
+        let end = self.cx.now();
+        self.time = end;
+        let mut line = format!("ok {}", end.as_nanos());
+        for op in &parsed {
+            if let Op::Read(bytes) | Op::Exchange(bytes) = op {
+                line.push(' ');
+                line.push_str(&to_hex(bytes));
+            }
+        }
+        self.reply(&line);
+        Ok(())
     }
 
     fn i2c(&mut self, t: &str, bus: &str, addr: &str, ops: &[&str]) -> Result<(), ExternalError> {

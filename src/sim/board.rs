@@ -6,23 +6,27 @@
 //! Built from the board's netlist (weft-design docs/21): every component whose part number the
 //! library knows and whose chip has a model becomes a model; components on the same SDA and SCL
 //! nets share an [`I2cBus`]; addresses come from the strap wiring ([`crate::board::address`]).
-//! Model pins besides the bus ([`I2cTarget::pins`]) connect to the nets they are on. A net's
-//! pull comes from resistors to a rail; a net that is a rail is fixed at its level.
+//! SPI chips on the same SCK net share an [`SpiBus`], each selected by its chip-select net.
+//! Model pins besides the bus ([`I2cTarget::pins`](super::I2cTarget::pins)) connect to the nets
+//! they are on. A net's pull comes from resistors to a rail; a net that is a rail is fixed at its
+//! level.
 //!
-//! Nets settle after every transfer, at every model event ([`I2cTarget::next_event`]) and when a
-//! test drives a net; each change is recorded as an [`Edge`] with its time. Floating or
-//! contended inputs and fights against a rail are reported as [`Finding`]s instead of guessed.
-//! Edges inside a transfer (a pin that changes at a byte's acknowledge) appear at the end of the
-//! transfer.
+//! Nets settle after every transfer, at every model event
+//! ([`I2cTarget::next_event`](super::I2cTarget::next_event)) and when a test drives a net; each
+//! change is recorded as an [`Edge`] with its time. Floating or contended inputs and fights
+//! against a rail are reported as [`Finding`]s instead of guessed. Edges inside a transfer (a pin
+//! that changes at a byte's acknowledge) appear at the end of the transfer.
 
 use std::collections::BTreeMap;
 
+use std::any::Any;
+
 use super::{
-    Clock, Drive, I2cBus, I2cTarget, Message, Nack, NetState, PinDir, Pull, SimTime, resolve,
+    Clock, Drive, I2cBus, Message, Model, Nack, NetState, NoTarget, PinDir, Pull, SimTime, SpiBus,
+    SpiOp, SpiTarget, resolve,
 };
 use crate::board::{self, Board, Rails};
-use crate::chip::BusKind;
-use crate::library::Library;
+use crate::library::{Library, Part};
 
 /// Settling rounds before a net is reported as oscillating.
 const MAX_ROUNDS: usize = 16;
@@ -53,9 +57,11 @@ pub struct Finding {
 
 /// A model placed on the board.
 #[derive(Debug, Clone)]
-struct Placed {
-    bus: String,
-    address: u16,
+enum Placed {
+    /// On the I2C bus on this SDA net, at this address.
+    I2c { bus: String, address: u16 },
+    /// On the SPI bus on this SCK net, selected by this net.
+    Spi { bus: String, cs: String },
 }
 
 /// One simulated net.
@@ -80,6 +86,10 @@ pub struct BoardSim {
     buses: BTreeMap<String, I2cBus>,
     /// SDA net -> SCL net of each bus.
     scl: BTreeMap<String, String>,
+    /// SPI buses by SCK net.
+    spi: BTreeMap<String, SpiBus>,
+    /// SCK net -> (MOSI, MISO) nets of each SPI bus, where the chips have them.
+    spi_data: BTreeMap<String, (Option<String>, Option<String>)>,
     chips: BTreeMap<String, Placed>,
     nets: BTreeMap<String, SimNet>,
     rails: Rails,
@@ -92,6 +102,7 @@ impl std::fmt::Debug for BoardSim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoardSim")
             .field("buses", &self.buses.keys())
+            .field("spi", &self.spi.keys())
             .field("chips", &self.chips.keys())
             .field("nets", &self.nets.keys())
             .finish_non_exhaustive()
@@ -105,7 +116,7 @@ impl BoardSim {
     ///
     /// # Errors
     /// When a modelled chip's bus pins are unconnected, its address is undefined, two chips share
-    /// an address, or one SDA net meets two SCL nets.
+    /// an address or a chip-select net, or one SDA (SCK) net meets two SCL (MOSI, MISO) nets.
     ///
     /// [`VirtualClock`]: super::VirtualClock
     /// @relation(PRT-012, scope=function)
@@ -123,6 +134,8 @@ impl BoardSim {
             board: board.clone(),
             buses: BTreeMap::new(),
             scl: BTreeMap::new(),
+            spi: BTreeMap::new(),
+            spi_data: BTreeMap::new(),
             chips: BTreeMap::new(),
             nets: BTreeMap::new(),
             rails: rails.clone(),
@@ -142,35 +155,34 @@ impl BoardSim {
                     .push(format!("{refdes} ({}): no model", part.name()));
                 continue;
             };
-            if part.chip.bus != BusKind::I2c {
-                sim.skipped.push(format!(
-                    "{refdes} ({}): {} is not simulated yet",
-                    part.name(),
-                    part.chip.bus
-                ));
-                continue;
-            }
-            let model = super::build(sim_ref)?;
-            let sda = board.role_net(refdes, &part, "sda")?.to_owned();
-            let scl = board.role_net(refdes, &part, "scl")?.to_owned();
-            let address = board::address(board, refdes, &part, rails)?;
-            if let Some(other) = sim.scl.get(&sda)
-                && *other != scl
-            {
-                return Err(format!(
-                    "{refdes}: SDA net {sda} is paired with SCL net {other} elsewhere, here with \
-                     {scl}."
-                ));
-            }
-            sim.scl.insert(sda.clone(), scl);
-            let pins = model.pins();
-            sim.buses
-                .entry(sda.clone())
-                .or_insert_with(|| I2cBus::with_clock(clock.clone()))
-                .attach(address, model)
-                .map_err(|_| format!("{refdes}: address {address:#04x} on {sda} is used twice."))?;
-            sim.chips
-                .insert(refdes.clone(), Placed { bus: sda, address });
+            let pins = match super::build(sim_ref)? {
+                Model::I2c(model) => {
+                    let sda = board.role_net(refdes, &part, "sda")?.to_owned();
+                    let scl = board.role_net(refdes, &part, "scl")?.to_owned();
+                    let address = board::address(board, refdes, &part, rails)?;
+                    if let Some(other) = sim.scl.get(&sda)
+                        && *other != scl
+                    {
+                        return Err(format!(
+                            "{refdes}: SDA net {sda} is paired with SCL net {other} elsewhere, \
+                             here with {scl}."
+                        ));
+                    }
+                    sim.scl.insert(sda.clone(), scl);
+                    let pins = model.pins();
+                    sim.buses
+                        .entry(sda.clone())
+                        .or_insert_with(|| I2cBus::with_clock(clock.clone()))
+                        .attach(address, model)
+                        .map_err(|_| {
+                            format!("{refdes}: address {address:#04x} on {sda} is used twice.")
+                        })?;
+                    sim.chips
+                        .insert(refdes.clone(), Placed::I2c { bus: sda, address });
+                    pins
+                }
+                Model::Spi(model) => sim.place_spi(refdes, &part, model, &clock)?,
+            };
             for (role, dir) in pins {
                 match board.role_net(refdes, &part, role) {
                     Ok(net) => sim.net_mut(net).pins.push((refdes.clone(), *role, *dir)),
@@ -185,6 +197,53 @@ impl BoardSim {
         }
         sim.settle();
         Ok(sim)
+    }
+
+    /// Places SPI model `model` of `refdes` on the bus of its SCK net; returns its other pins.
+    fn place_spi<C: Clock + Clone + 'static>(
+        &mut self,
+        refdes: &str,
+        part: &Part<'_>,
+        model: Box<dyn SpiTarget>,
+        clock: &C,
+    ) -> Result<&'static [(&'static str, PinDir)], String> {
+        let sck = self.board.role_net(refdes, part, "sck")?.to_owned();
+        let cs = self.board.role_net(refdes, part, "cs")?.to_owned();
+        let data = (
+            self.board
+                .role_net(refdes, part, "sdi")
+                .ok()
+                .map(str::to_owned),
+            self.board
+                .role_net(refdes, part, "sdo")
+                .ok()
+                .map(str::to_owned),
+        );
+        let known = self.spi_data.entry(sck.clone()).or_default();
+        for (mine, theirs, what) in [
+            (&data.0, &mut known.0, "MOSI"),
+            (&data.1, &mut known.1, "MISO"),
+        ] {
+            match (mine, theirs.as_ref()) {
+                (Some(m), Some(t)) if m != t => {
+                    return Err(format!(
+                        "{refdes}: SCK net {sck} is paired with {what} net {t} \
+                         elsewhere, here with {m}."
+                    ));
+                }
+                (Some(m), None) => *theirs = Some(m.clone()),
+                _ => {}
+            }
+        }
+        let pins = model.pins();
+        self.spi
+            .entry(sck.clone())
+            .or_insert_with(|| SpiBus::with_clock(clock.clone()))
+            .attach(&cs, model)
+            .map_err(|_| format!("{refdes}: chip select {cs} on {sck} is used twice."))?;
+        self.chips
+            .insert(refdes.to_owned(), Placed::Spi { bus: sck, cs });
+        Ok(pins)
     }
 
     /// The simulated net `name`, created on first use with its rail and pull.
@@ -245,22 +304,73 @@ impl BoardSim {
         self.buses.get_mut(&name)
     }
 
-    /// The model of component `refdes`, if it is a `T`.
-    pub fn chip<T: I2cTarget>(&self, refdes: &str) -> Option<&T> {
-        let placed = self.chips.get(refdes)?;
-        self.buses.get(&placed.bus)?.target(placed.address)
+    /// The model of component `refdes`, if it is a `T` (an I2C or an SPI model).
+    pub fn chip<T: Any>(&self, refdes: &str) -> Option<&T> {
+        let model: &dyn Any = match self.chips.get(refdes)? {
+            Placed::I2c { bus, address } => self.buses.get(bus)?.target_dyn(*address)?,
+            Placed::Spi { bus, cs } => self.spi.get(bus)?.target_dyn(cs)?,
+        };
+        model.downcast_ref()
     }
 
     /// The model of component `refdes`, if it is a `T`, for setting inputs such as an ADC
     /// voltage. Call [`settle`](Self::settle) afterwards if a pin may change.
-    pub fn chip_mut<T: I2cTarget>(&mut self, refdes: &str) -> Option<&mut T> {
-        let placed = self.chips.get(refdes)?;
-        self.buses.get_mut(&placed.bus)?.target_mut(placed.address)
+    pub fn chip_mut<T: Any>(&mut self, refdes: &str) -> Option<&mut T> {
+        let model: &mut dyn Any = match self.chips.get(refdes)? {
+            Placed::I2c { bus, address } => self.buses.get_mut(bus)?.target_dyn_mut(*address)?,
+            Placed::Spi { bus, cs } => self.spi.get_mut(bus)?.target_dyn_mut(cs)?,
+        };
+        model.downcast_mut()
     }
 
-    /// The bus (SDA net) and address of component `refdes`.
+    /// The bus (SDA net) and address of I2C component `refdes`.
     pub fn placement(&self, refdes: &str) -> Option<(&str, u16)> {
-        self.chips.get(refdes).map(|p| (p.bus.as_str(), p.address))
+        match self.chips.get(refdes)? {
+            Placed::I2c { bus, address } => Some((bus.as_str(), *address)),
+            Placed::Spi { .. } => None,
+        }
+    }
+
+    /// The bus (SCK net) and chip-select net of SPI component `refdes`.
+    pub fn spi_placement(&self, refdes: &str) -> Option<(&str, &str)> {
+        match self.chips.get(refdes)? {
+            Placed::Spi { bus, cs } => Some((bus.as_str(), cs.as_str())),
+            Placed::I2c { .. } => None,
+        }
+    }
+
+    /// The SPI bus on SCK net `label`.
+    pub fn spi_bus(&self, label: &str) -> Option<&SpiBus> {
+        self.spi.get(self.net_name(label)?)
+    }
+
+    /// The SPI bus on SCK net `label`. Call [`settle`](Self::settle) afterwards.
+    pub fn spi_bus_mut(&mut self, label: &str) -> Option<&mut SpiBus> {
+        let name = self.board.find_net(label)?.to_owned();
+        self.spi.get_mut(&name)
+    }
+
+    /// Runs an SPI transaction on the bus on SCK net `bus` with the chip selected by net `cs`,
+    /// keeping it selected afterwards if `keep_selected` (see [`SpiBus::transfer_part`]), then
+    /// lets the nets settle.
+    ///
+    /// # Errors
+    /// When the bus or the chip-select net is unknown.
+    /// @relation(PRT-018, scope=function)
+    pub fn spi_transfer(
+        &mut self,
+        bus: &str,
+        cs: &str,
+        ops: &mut [SpiOp<'_>],
+        keep_selected: bool,
+    ) -> Result<(), NoTarget> {
+        let cs_net = self.board.find_net(cs).unwrap_or(cs).to_owned();
+        let result = match self.spi_bus_mut(bus) {
+            Some(b) => b.transfer_part(&cs_net, ops, keep_selected),
+            None => Err(NoTarget(cs_net)),
+        };
+        self.settle();
+        result
     }
 
     /// Runs a transfer on the bus on SDA net `bus`, then lets the nets settle.
@@ -297,10 +407,15 @@ impl BoardSim {
         true
     }
 
-    /// The earliest time a model changes state on its own ([`I2cTarget::next_event`] of every
-    /// bus), for a scheduler.
+    /// The earliest time a model changes state on its own (the earliest
+    /// [`I2cTarget::next_event`](super::I2cTarget::next_event) of every I2C and SPI model), for a
+    /// scheduler.
     pub fn next_event(&self) -> Option<SimTime> {
-        self.buses.values().filter_map(I2cBus::next_event).min()
+        self.buses
+            .values()
+            .filter_map(I2cBus::next_event)
+            .chain(self.spi.values().filter_map(SpiBus::next_event))
+            .min()
     }
 
     /// Advances time to `t`, settling the nets at every model event on the way. Meant for a
@@ -308,8 +423,7 @@ impl BoardSim {
     /// lies in the future.
     pub fn run_until(&mut self, t: SimTime) {
         for _ in 0..MAX_EVENTS {
-            let next = self.buses.values().filter_map(I2cBus::next_event).min();
-            match next {
+            match self.next_event() {
                 Some(event) if event <= t => {
                     self.clock.advance_to(event);
                     if self.clock.now() < event {
@@ -329,6 +443,9 @@ impl BoardSim {
     /// @relation(PRT-012, scope=function)
     pub fn settle(&mut self) {
         for bus in self.buses.values_mut() {
+            bus.sync();
+        }
+        for bus in self.spi.values_mut() {
             bus.sync();
         }
         let now = self.clock.now();
@@ -376,10 +493,19 @@ impl BoardSim {
     }
 
     fn pin_drive(&self, refdes: &str, role: &str) -> Drive {
-        self.chips
-            .get(refdes)
-            .and_then(|p| self.buses.get(&p.bus)?.target_dyn(p.address))
-            .map_or(Drive::Released, |model| model.pin_drive(role))
+        match self.chips.get(refdes) {
+            Some(Placed::I2c { bus, address }) => self
+                .buses
+                .get(bus)
+                .and_then(|b| b.target_dyn(*address))
+                .map_or(Drive::Released, |m| m.pin_drive(role)),
+            Some(Placed::Spi { bus, cs }) => self
+                .spi
+                .get(bus)
+                .and_then(|b| b.target_dyn(cs))
+                .map_or(Drive::Released, |m| m.pin_drive(role)),
+            None => Drive::Released,
+        }
     }
 
     fn apply(&mut self, now: SimTime, name: &str, state: NetState) {
@@ -422,15 +548,22 @@ impl BoardSim {
             });
         }
         for (refdes, role) in inputs {
-            let Some(placed) = self.chips.get(&refdes) else {
-                continue;
-            };
-            if let Some(model) = self
-                .buses
-                .get_mut(&placed.bus)
-                .and_then(|b| b.target_dyn_mut(placed.address))
-            {
-                model.pin_input(role, state);
+            match self.chips.get(&refdes) {
+                Some(Placed::I2c { bus, address }) => {
+                    if let Some(model) = self
+                        .buses
+                        .get_mut(bus)
+                        .and_then(|b| b.target_dyn_mut(*address))
+                    {
+                        model.pin_input(role, state);
+                    }
+                }
+                Some(Placed::Spi { bus, cs }) => {
+                    if let Some(model) = self.spi.get_mut(bus).and_then(|b| b.target_dyn_mut(cs)) {
+                        model.pin_input(role, state);
+                    }
+                }
+                None => {}
             }
         }
     }

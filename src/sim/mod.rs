@@ -24,12 +24,14 @@
 mod ads1115;
 mod at24;
 mod board;
+mod eeprom25;
 pub mod external;
 #[cfg(feature = "embedded-hal")]
 mod hal;
 mod mcp4728;
 mod net;
 mod sched;
+mod spi;
 mod time;
 
 use std::any::Any;
@@ -39,13 +41,15 @@ use std::time::Duration;
 pub use ads1115::Ads1115;
 pub use at24::At24;
 pub use board::{BoardSim, Edge, Finding};
+pub use eeprom25::Eeprom25;
 #[cfg(feature = "embedded-hal")]
 pub use hal::HalNack;
 pub use mcp4728::{Channel as Mcp4728Channel, Mcp4728};
 pub use net::{Drive, NetState, PinDir, Pull, resolve};
-#[cfg(feature = "embedded-hal")]
-pub use sched::CxI2c;
 pub use sched::{Cx, EdgeDir, RunError, Scheduler, TraceEntry, UnknownNet};
+#[cfg(feature = "embedded-hal")]
+pub use sched::{CxI2c, CxSpi};
+pub use spi::{ChipSelectInUse, DEFAULT_SPI_HZ, NoTarget, SpiBus, SpiOp};
 pub use time::{Clock, ClockDomain, HostClock, SimTime, VirtualClock};
 
 use crate::chip::Sim;
@@ -122,7 +126,7 @@ pub trait I2cTarget: Any + Send {
     }
 }
 
-/// An SPI target at byte level. No SPI models exist yet; the trait fixes the shape for them.
+/// An SPI target at byte level. An [`SpiBus`] selects it by its chip-select net.
 pub trait SpiTarget: Any + Send {
     /// Time has reached `now`; see [`I2cTarget::advance`].
     fn advance(&mut self, now: SimTime) {
@@ -138,6 +142,19 @@ pub trait SpiTarget: Any + Send {
     fn transfer(&mut self, mosi: u8) -> u8;
     /// Chip select released.
     fn deselect(&mut self) {}
+    /// Pins besides the bus that the model reads or drives; see [`I2cTarget::pins`].
+    fn pins(&self) -> &'static [(&'static str, PinDir)] {
+        &[]
+    }
+    /// How the model drives output pin `role` now.
+    fn pin_drive(&self, role: &str) -> Drive {
+        let _ = role;
+        Drive::Released
+    }
+    /// The net on input pin `role` settled to `state`.
+    fn pin_input(&mut self, role: &str, state: NetState) {
+        let _ = (role, state);
+    }
 }
 
 /// One message of a transfer.
@@ -455,13 +472,40 @@ impl I2cBus {
 }
 
 /// Model names [`build`] knows.
-pub const MODELS: &[&str] = &["ads1115", "at24", "mcp4728"];
+pub const MODELS: &[&str] = &["ads1115", "at24", "eeprom25", "mcp4728"];
+
+/// A model built from a chip file, for the bus it sits on.
+pub enum Model {
+    /// An I2C target.
+    I2c(Box<dyn I2cTarget>),
+    /// An SPI target.
+    Spi(Box<dyn SpiTarget>),
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::I2c(_) => "Model::I2c",
+            Self::Spi(_) => "Model::Spi",
+        })
+    }
+}
+
+impl Model {
+    /// The bus the model sits on.
+    pub fn bus(&self) -> crate::chip::BusKind {
+        match self {
+            Self::I2c(_) => crate::chip::BusKind::I2c,
+            Self::Spi(_) => crate::chip::BusKind::Spi,
+        }
+    }
+}
 
 /// Builds the model a chip file refers to.
 ///
 /// # Errors
 /// For an unknown model name or invalid parameters.
-pub fn build(sim: &Sim) -> Result<Box<dyn I2cTarget>, String> {
+pub fn build(sim: &Sim) -> Result<Model, String> {
     let param = |name: &str| {
         sim.params
             .get(name)
@@ -469,8 +513,26 @@ pub fn build(sim: &Sim) -> Result<Box<dyn I2cTarget>, String> {
             .ok_or_else(|| format!("sim model {} needs parameter `{name}`", sim.model))
     };
     match sim.model.as_str() {
-        "ads1115" => Ok(Box::new(Ads1115::new())),
-        "mcp4728" => Ok(Box::new(Mcp4728::new())),
+        "ads1115" => Ok(Model::I2c(Box::new(Ads1115::new()))),
+        "mcp4728" => Ok(Model::I2c(Box::new(Mcp4728::new()))),
+        "eeprom25" => {
+            let (size, page) = (param("size")?, param("page")?);
+            let mut eeprom = Eeprom25::new(size, page).ok_or_else(|| format!("eeprom25: size {size} and page {page} must be powers of two, page <= size, size <= 64 KiB"))?;
+            // Optional: write cycle time t_WC in microseconds (default 5 ms).
+            if let Some(us) = sim.params.get("write_cycle_us") {
+                eeprom.set_write_cycle(Duration::from_micros(*us));
+            }
+            // Optional: addresses from here on are permanently write-protected.
+            if let Some(from) = sim.params.get("protected_from") {
+                eeprom.protect_from(usize::try_from(*from).unwrap_or(usize::MAX));
+            }
+            // Optional: a factory EUI-48 (48 bits) and where it is stored.
+            if let Some(eui) = sim.params.get("eui48") {
+                let at = param("eui48_at")?;
+                eeprom.program(at, eui.to_be_bytes().get(2..).unwrap_or_default());
+            }
+            Ok(Model::Spi(Box::new(eeprom)))
+        }
         "at24" => {
             let (size, page) = (param("size")?, param("page")?);
             let mut eeprom = At24::new(size, page).ok_or_else(|| format!("at24: size {size} and page {page} must be powers of two, page <= size, size <= 64 KiB"))?;
@@ -478,7 +540,7 @@ pub fn build(sim: &Sim) -> Result<Box<dyn I2cTarget>, String> {
             if let Some(us) = sim.params.get("write_cycle_us") {
                 eeprom.set_write_cycle(Duration::from_micros(*us));
             }
-            Ok(Box::new(eeprom))
+            Ok(Model::I2c(Box::new(eeprom)))
         }
         other => Err(format!(
             "unknown sim model `{other}` (known: {})",
