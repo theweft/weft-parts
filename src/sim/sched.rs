@@ -14,7 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::{BoardSim, Clock, Drive, Message, Nack, NetState, SimTime};
+use super::external::{self, ExternalError};
+use super::{BoardSim, Clock, Drive, Edge, Message, Nack, NetState, SimTime};
 use crate::board::{Board, Rails};
 use crate::library::Library;
 
@@ -82,6 +83,13 @@ pub enum RunError {
         /// The panic message.
         message: String,
     },
+    /// An external initiator broke the protocol, failed or disconnected (docs/23 §9).
+    External {
+        /// The initiator's name.
+        initiator: String,
+        /// What went wrong.
+        message: String,
+    },
     /// More than ten million scheduling decisions without reaching the end time.
     Runaway {
         /// Global time when the run gave up.
@@ -94,6 +102,9 @@ impl std::fmt::Display for RunError {
         match self {
             Self::Panicked { initiator, message } => {
                 write!(f, "initiator {initiator} panicked: {message}")
+            }
+            Self::External { initiator, message } => {
+                write!(f, "external initiator {initiator}: {message}")
             }
             Self::Runaway { at } => write!(f, "no progress past {at} (too many events)"),
         }
@@ -116,6 +127,9 @@ impl std::error::Error for UnknownNet {}
 
 /// Unwinds an initiator thread when the scheduler is dropped while the initiator waits.
 struct Shutdown;
+
+/// Ends an external initiator's thread with its error (reported as [`RunError::External`]).
+struct ExternalFailure(ExternalError);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Turn {
@@ -353,6 +367,25 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Adds an external simulator as an initiator, connected through `stream` (a TCP or Unix
+    /// socket, a child's stdin/stdout); see the protocol in docs/23 §9. It starts like
+    /// [`spawn`](Self::spawn); a protocol error, a failure or a disconnect before `bye` stops the
+    /// run with [`RunError::External`].
+    ///
+    /// # Errors
+    /// When the operating system cannot start a thread.
+    /// @relation(PRT-017, scope=function)
+    pub fn spawn_external<S>(&mut self, name: &str, stream: S) -> std::io::Result<()>
+    where
+        S: std::io::Read + std::io::Write + Send + 'static,
+    {
+        self.spawn(name, move |cx| {
+            if let Err(error) = external::serve(&cx, stream) {
+                panic::resume_unwind(Box::new(ExternalFailure(error)));
+            }
+        })
+    }
+
     /// Runs every event up to and including time `t`, then moves global time to `t`.
     ///
     /// Initiators still waiting for an edge at the end stay waiting (see
@@ -484,13 +517,18 @@ fn run_initiator<F: FnOnce(Cx)>(cx: Cx, name: &str, f: F) {
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| f(cx)));
     let mut st = shared.lock();
-    if let Err(payload) = result
-        && !payload.is::<Shutdown>()
-    {
-        st.panicked = Some(RunError::Panicked {
-            initiator: name.to_owned(),
-            message: panic_message(payload.as_ref()),
-        });
+    if let Err(payload) = result {
+        if let Some(ExternalFailure(error)) = payload.downcast_ref::<ExternalFailure>() {
+            st.panicked = Some(RunError::External {
+                initiator: name.to_owned(),
+                message: error.to_string(),
+            });
+        } else if !payload.is::<Shutdown>() {
+            st.panicked = Some(RunError::Panicked {
+                initiator: name.to_owned(),
+                message: panic_message(payload.as_ref()),
+            });
+        }
     }
     st.dequeue(id);
     st.inits[id].waiter = None;
@@ -660,6 +698,29 @@ impl Cx {
         }
         let mut st = self.yield_now(st);
         Ok(st.inits[self.id].woken_by.take())
+    }
+
+    /// Net changes after the first `seen` (all of them for 0) and the new count, without
+    /// synchronising.
+    pub(crate) fn edges_since(&self, seen: usize) -> (Vec<Edge>, usize) {
+        let st = self.shared.lock();
+        let edges = st.board.edges();
+        (edges.get(seen..).unwrap_or_default().to_vec(), edges.len())
+    }
+
+    /// The full name of net `label`, without synchronising.
+    pub(crate) fn net_full_name(&self, label: &str) -> Option<String> {
+        self.shared.lock().board.net_name(label).map(str::to_owned)
+    }
+
+    /// Whether SDA net `bus` has a bus, without synchronising.
+    pub(crate) fn has_bus(&self, bus: &str) -> bool {
+        self.shared.lock().board.bus(bus).is_some()
+    }
+
+    /// The scheduler's quantum.
+    pub(crate) fn quantum(&self) -> Duration {
+        self.shared.lock().quantum
     }
 
     /// An embedded-hal `I2c` on the bus on SDA net `bus`, for drivers written for MCUs.

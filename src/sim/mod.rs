@@ -24,6 +24,7 @@
 mod ads1115;
 mod at24;
 mod board;
+pub mod external;
 #[cfg(feature = "embedded-hal")]
 mod hal;
 mod mcp4728;
