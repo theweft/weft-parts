@@ -27,6 +27,16 @@
 //   gpioPortB:
 //       0 -> wp@0
 //
+// WeftHubSPI forwards an SPI controller's bytes to the chip selected by one net. Renode's STM32
+// SPI model never ends a frame, so the chip select comes from the firmware's GPIO pin, which also
+// keeps the PA4 route to SYSCFG:
+//
+//   eeprom25: Weft.WeftHubSPI @ spi1
+//       port: 7600
+//       cs: "CS0"
+//   gpioPortA:
+//       4 -> eeprom25@0 | syscfg#0@4
+//
 // Time: every request carries the CPU's exact virtual time (the CPU is synchronised first). After
 // a transfer the CPU skips the bus time the hub reports, so firmware delays and polling see real
 // I2C durations. With input nets, a timer syncs with the hub at the next change the hub names: a
@@ -50,6 +60,7 @@ using Antmicro.Renode.Core;
 using Antmicro.Renode.Logging;
 using Antmicro.Renode.Peripherals.CPU;
 using Antmicro.Renode.Peripherals.I2C;
+using Antmicro.Renode.Peripherals.SPI;
 using Antmicro.Renode.Peripherals.Timers;
 using Antmicro.Renode.Time;
 
@@ -134,6 +145,74 @@ namespace Antmicro.Renode.Peripherals.Weft
         private readonly string bus;
         private readonly HubLink link;
         private readonly List<byte[]> writes = new List<byte[]>();
+    }
+
+    public class WeftHubSPI : ISPIPeripheral, IGPIOReceiver
+    {
+        public WeftHubSPI(IMachine machine, int port, string cs, string host = "127.0.0.1", string bus = "SCK", string name = "renode")
+        {
+            this.cs = cs;
+            this.bus = bus;
+            link = HubLink.Get(machine, host, port, name);
+        }
+
+        /// One byte each way. The chip stays selected on the hub until the chip select pin rises.
+        public byte Transmit(byte data)
+        {
+            if(!selected)
+            {
+                this.Log(LogLevel.Warning, "weft hub: byte 0x{0:x2} with {1} not selected", data, cs);
+                return 0xff;
+            }
+            var start = link.Time(link.Now());
+            var reply = link.Request($"spi {start} {bus} {cs} x{data:x2} +")?.Split(' ');
+            if(reply == null || reply.Length < 3 || reply[0] != "ok" || !ulong.TryParse(reply[1], out var end))
+            {
+                return 0xff;
+            }
+            open = true;
+            link.Ended(start, end);
+            return Convert.ToByte(reply[2], 16);
+        }
+
+        public void FinishTransmission()
+        {
+            Release();
+        }
+
+        /// The chip select pin (active low).
+        public void OnGPIO(int number, bool value)
+        {
+            selected = !value;
+            if(value)
+            {
+                Release();
+            }
+        }
+
+        public void Reset()
+        {
+            selected = false;
+            open = false;
+        }
+
+        private void Release()
+        {
+            if(!open)
+            {
+                return;
+            }
+            open = false;
+            var now = link.Now();
+            link.Request($"spi {link.Time(now)} {bus} {cs}");
+            link.Changed(now);
+        }
+
+        private readonly string cs;
+        private readonly string bus;
+        private readonly HubLink link;
+        private bool selected;
+        private bool open;
     }
 
     public class WeftHubNet : IGPIOReceiver

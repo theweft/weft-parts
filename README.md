@@ -25,9 +25,11 @@ takes, and expose analog inputs and outputs to the test. They do not model elect
 | TI ADS1115 ADC | VSSOP-10 | registers, single-shot and continuous conversion, MUX, PGA, conversion time 1/DR with optional rate deviation, wake-up, comparator and ALERT/RDY (including SMBus alert response) | |
 | Microchip MCP4728 DAC | MSOP-10 | all write commands except address bits, register read, LDAC/UDAC/general call, output voltage, EEPROM write time with RDY/BSY | address bit commands |
 | 24C32 EEPROM | 8-pin SOIC/TSSOP/MSOP/DIP | addressing, page writes, sequential reads, write cycle (NACK until t_WR ends), WP pin | |
+| Microchip 25AA02E48 SPI EEPROM | SOIC-8 | READ, WRITE, WREN, WRDI, RDSR, WRSR, write enable latch, page writes, write cycle with WIP, block protection, protected upper quarter with EUI-48 | WP and HOLD pins, SPI mode |
 
 Each model is tested with an independent open-source Rust driver for the chip (`ads1x1x`,
-`mcp4728`, `eeprom24x`) and with the byte sequences the Linux driver sends.
+`mcp4728`, `eeprom24x`, `eeprom25aa02e48`) and, for the I2C chips, with the byte sequences the
+Linux driver sends. SPI chips sit on an `SpiBus` per SCK net, selected by their chip-select net.
 
 ## Chip file
 
@@ -161,10 +163,10 @@ initiators at equal times; a quantum for temporal decoupling; waits on net edges
 
 Another simulator joins as an external initiator (`spawn_external`) over any byte stream with a
 small text protocol (`sim::external`): QEMU, Renode or a script. `cosim/renode` has Renode
-peripherals that forward an emulated I2C controller to the hub and join MCU pins to the board's
-nets, and STM32F746 firmware that drives the HAT's EEPROM and ADC models through the `eeprom24x`
-and `ads1x1x` crates, write-protects the EEPROM from a pin and sleeps until the ADC's ALERT/RDY
-interrupts; `just cosim` (in `nix develop .#cosim`, Linux) builds it and checks the results and the
+peripherals that forward an emulated I2C and SPI controller to the hub and join MCU pins to the
+board's nets, and STM32F746 firmware that drives the HAT's EEPROM and ADC models through the
+`eeprom24x` and `ads1x1x` crates and an SPI EEPROM through `eeprom25aa02e48`, write-protects the
+EEPROM from a pin and sleeps until the ADC's ALERT/RDY interrupts; `just cosim` (in `nix develop .#cosim`, Linux) builds it and checks the results and the
 timing on the hub's clock. `just bench` measures handovers: about 7 µs each, and a firmware-like
 workload runs about 30 times faster than real time.
 

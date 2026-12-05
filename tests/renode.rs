@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use weft_parts::Library;
 use weft_parts::board::{Rails, kicad};
-use weft_parts::sim::{Ads1115, Drive, NetState, Scheduler, SimTime, TraceEntry};
+use weft_parts::sim::{Ads1115, Drive, Eeprom25, NetState, Scheduler, SimTime, TraceEntry};
 
 fn firmware() -> PathBuf {
     std::env::var_os("WEFT_COSIM_FIRMWARE").map_or_else(
@@ -93,7 +93,8 @@ fn write_scripts(work: &Path, elf: &Path, port: u16) -> (PathBuf, PathBuf) {
              alert: Weft.WeftHubNet @ none\n    port: {port}\n    net: \"ALERT\"\n    -> gpioPortA@0\n\n\
              wp: Weft.WeftHubNet @ none\n    port: {port}\n    net: \"EEPROM_WP\"\n    mode: \"pushpull\"\n\n\
              gpioPortB:\n    0 -> wp@0 | syscfg#1@0 | timer1@01 | timer3@02 | timer8@01\n\n\
-             gpioPortA:\n    0 -> syscfg#0@0 | timer2@00 | timer5@00\n"
+             eeprom25: Weft.WeftHubSPI @ spi1\n    port: {port}\n    cs: \"CS0\"\n\n\
+             gpioPortA:\n    0 -> syscfg#0@0 | timer2@00 | timer5@00\n    4 -> eeprom25@0 | syscfg#0@4\n"
         ),
     )
     .unwrap();
@@ -239,6 +240,8 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
     assert!(line.contains(" adc=8000 "), "{line}");
     assert!(line.contains(" adc_irq=16000 "), "{line}");
 
+    check_spi(&mut sched, &output);
+
     let uses = bus_uses(&sched.trace(), "renode");
     assert!(uses.len() >= 8, "{uses:?}");
     // The firmware's 6 ms delay between the EEPROM write and the read-back happened in Renode's
@@ -255,7 +258,7 @@ fn renode_firmware_reads_the_eeprom_and_adc_models() {
 /// Renode: a pulse on ALERT before the firmware arms its interrupt, which Renode hears of at the
 /// pulse's own times through the hub's next change.
 fn scheduler() -> Scheduler {
-    let board = kicad::parse(include_str!("fixtures/hat.net"), &[]).unwrap();
+    let board = kicad::parse(include_str!("fixtures/hat_spi.net"), &[]).unwrap();
     let library = Library::builtin().unwrap();
     let rails = Rails::from_parts(&board, &library);
     let mut sched = Scheduler::new(&board, &library, &rails).unwrap();
@@ -335,6 +338,31 @@ fn check_pins(sched: &mut Scheduler, uses: &[u64], line: &str, work: &Path) {
         println!("ALERT fell at {at} ns; the firmware used the bus at {next} ns");
         assert!(next - at < 20_000, "{} ns from ALERT to the bus", next - at);
     }
+}
+
+/// The SPI EEPROM (U4 on SPI1, chip select PA4): the driver read the EUI-48 and wrote a page; each
+/// byte took 8 SCK periods at 1 MHz on the hub clock.
+fn check_spi(sched: &mut Scheduler, output: &str) {
+    let line = output
+        .lines()
+        .find(|l| l.starts_with("weft-cosim spi"))
+        .expect("SPI line");
+    assert_eq!(line, "weft-cosim spi_eui=0004a3123456 spi=01020304");
+    let (page, cycles) = sched.with_board(|b| {
+        let eeprom = b.chip::<Eeprom25>("U4").unwrap();
+        (eeprom.memory()[0x20..0x24].to_vec(), eeprom.write_cycles())
+    });
+    assert_eq!((page.as_slice(), cycles), (&[1, 2, 3, 4][..], 1));
+    let bytes: Vec<u64> = sched
+        .trace()
+        .iter()
+        .filter(|e| e.what == "renode uses SCK")
+        .map(|e| e.at.as_nanos())
+        .collect();
+    // One request per byte: READ, address, six EUI-48 bytes; WREN; WRITE, address, four bytes;
+    // READ, address, four bytes; and a release at the end of each of the four transactions.
+    assert_eq!(bytes.len(), 8 + 1 + 6 + 6 + 4, "{bytes:?}");
+    assert!(bytes[1] - bytes[0] >= 8_000, "{bytes:?}");
 }
 
 /// The value of `name=` in the firmware's result line.

@@ -5,7 +5,8 @@
 //! the HAT's EEPROM and ADC, which live in weft-parts behind the hub, through off-the-shelf
 //! drivers (`eeprom24x`, `ads1x1x`) on a small driver for the STM32 I2C controller. PB0 drives
 //! the EEPROM's write protect; the ADC's ALERT/RDY reaches PA0 and interrupts through EXTI0.
-//! Results go to USART1 as one line, then `done`.
+//! The 25AA02E48 SPI EEPROM sits on SPI1 with its chip select on PA4, driven by the
+//! `eeprom25aa02e48` crate. Results go to USART1 as one line, then `done`.
 #![no_std]
 #![no_main]
 
@@ -17,7 +18,9 @@ use ads1x1x::{Ads1x1x, ComparatorQueue, TargetAddr, channel};
 use cortex_m::delay::Delay;
 use cortex_m_rt::{entry, exception};
 use eeprom24x::{Eeprom24x, SlaveAddr};
+use eeprom25aa02e48::Eeprom25aa02e48;
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
+use embedded_hal::spi::{self, SpiDevice};
 
 /// SysTick clock of Renode's stm32f746.repl.
 const CORE_HZ: u32 = 216_000_000;
@@ -34,7 +37,12 @@ mod reg {
     pub const USART_CR1: usize = 0x00;
     pub const USART_ISR: usize = 0x1c;
     pub const USART_TDR: usize = 0x28;
+    pub const GPIOA: usize = 0x4002_0000;
     pub const GPIOB: usize = 0x4002_0400;
+    pub const SPI1: usize = 0x4001_3000;
+    pub const SPI_CR1: usize = 0x00;
+    pub const SPI_SR: usize = 0x08;
+    pub const SPI_DR: usize = 0x0c;
     pub const GPIO_MODER: usize = 0x00;
     pub const GPIO_BSRR: usize = 0x18;
     pub const EXTI: usize = 0x4001_3c00;
@@ -97,6 +105,79 @@ fn rd(addr: usize) -> u32 {
 fn wr(addr: usize, value: u32) {
     // SAFETY: a memory-mapped register of the STM32F746.
     unsafe { write_volatile(addr as *mut u32, value) }
+}
+
+/// Polled driver for the STM32 SPI controller (SPI1, master, 8-bit frames) with its chip select
+/// on PA4 as a GPIO: one transaction per embedded-hal `SpiDevice::transaction`.
+struct StmSpi;
+
+impl StmSpi {
+    fn new() -> Self {
+        let moder = rd(reg::GPIOA + reg::GPIO_MODER);
+        wr(
+            reg::GPIOA + reg::GPIO_MODER,
+            (moder & !(0b11 << 8)) | (0b01 << 8),
+        );
+        Self::select(false);
+        // Master, f_PCLK / 64, software slave management (SSM, SSI), enabled.
+        wr(
+            reg::SPI1 + reg::SPI_CR1,
+            (1 << 2) | (0b101 << 3) | (1 << 9) | (1 << 8) | (1 << 6),
+        );
+        Self
+    }
+
+    fn select(on: bool) {
+        wr(
+            reg::GPIOA + reg::GPIO_BSRR,
+            if on { 1 << (4 + 16) } else { 1 << 4 },
+        );
+    }
+
+    fn byte(out: u8) -> u8 {
+        // SAFETY: the data register of SPI1, accessed as a byte for 8-bit frames.
+        unsafe { write_volatile((reg::SPI1 + reg::SPI_DR) as *mut u8, out) };
+        while rd(reg::SPI1 + reg::SPI_SR) & 1 == 0 {}
+        // SAFETY: as above.
+        unsafe { read_volatile((reg::SPI1 + reg::SPI_DR) as *const u8) }
+    }
+}
+
+impl spi::ErrorType for StmSpi {
+    type Error = core::convert::Infallible;
+}
+
+impl SpiDevice for StmSpi {
+    fn transaction(
+        &mut self,
+        operations: &mut [spi::Operation<'_, u8>],
+    ) -> Result<(), Self::Error> {
+        Self::select(true);
+        for op in operations {
+            match op {
+                spi::Operation::Read(buf) => buf.iter_mut().for_each(|b| *b = Self::byte(0)),
+                spi::Operation::Write(bytes) => bytes.iter().for_each(|b| {
+                    Self::byte(*b);
+                }),
+                spi::Operation::Transfer(read, write) => {
+                    for i in 0..read.len().max(write.len()) {
+                        let b = Self::byte(write.get(i).copied().unwrap_or(0));
+                        if let Some(slot) = read.get_mut(i) {
+                            *slot = b;
+                        }
+                    }
+                }
+                spi::Operation::TransferInPlace(buf) => {
+                    buf.iter_mut().for_each(|b| *b = Self::byte(*b));
+                }
+                spi::Operation::DelayNs(ns) => {
+                    cortex_m::asm::delay(ns.saturating_mul(CORE_HZ / 1_000_000) / 1000);
+                }
+            }
+        }
+        Self::select(false);
+        Ok(())
+    }
 }
 
 const ISR_TXIS: u32 = 1 << 1;
@@ -182,9 +263,9 @@ impl I2c for StmI2c {
     }
 }
 
-struct Hex([u8; 4]);
+struct Hex<'a>(&'a [u8]);
 
-impl core::fmt::Display for Hex {
+impl core::fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
@@ -263,11 +344,25 @@ fn main() -> ! {
         })
         .flatten();
 
+    // The SPI EEPROM: its EUI-48, then a page written, the write cycle waited out, read back.
+    let mut spi_eeprom = Eeprom25aa02e48::new(StmSpi::new());
+    let eui = spi_eeprom.read_eui48().unwrap_or([0; 6]);
+    let _ = spi_eeprom.write_page(0x20, &[1, 2, 3, 4]);
+    delay.delay_ms(6);
+    let mut spi_back = [0; 4];
+    let _ = spi_eeprom.read(0x20, &mut spi_back);
+
+    let _ = writeln!(
+        uart,
+        "weft-cosim spi_eui={} spi={}",
+        Hex(&eui),
+        Hex(&spi_back)
+    );
     let _ = writeln!(
         uart,
         "weft-cosim eeprom_write={write} eeprom_read={read} eeprom={} wp_kept={} adc={} polls={polls} adc_irq={} alerts={}",
-        Hex(back),
-        Hex(kept),
+        Hex(&back),
+        Hex(&kept),
         value.unwrap_or(i16::MIN),
         irq_value.unwrap_or(i16::MIN),
         ALERTS.load(Ordering::Relaxed),
