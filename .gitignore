@@ -3,3 +3,4 @@
 /.direnv
 __pycache__/
 /cosim/renode/firmware/target
+/cosim/qemu/init/target

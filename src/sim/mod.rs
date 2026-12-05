@@ -207,6 +207,8 @@ pub struct I2cBus {
     clock: Box<dyn Clock>,
     scl: ClockDomain,
     last_end: SimTime,
+    /// A transfer left open (no stop yet): its address and the direction of its last message.
+    open: Option<(u16, bool)>,
 }
 
 impl std::fmt::Debug for I2cBus {
@@ -264,6 +266,7 @@ impl I2cBus {
             clock: Box::new(clock),
             scl: ClockDomain::nominal(DEFAULT_SPEED_HZ),
             last_end: SimTime::ZERO,
+            open: None,
         }
     }
 
@@ -361,16 +364,152 @@ impl I2cBus {
         messages: &mut [Message<'_>],
         merge_adjacent: bool,
     ) -> Result<(), Nacked> {
+        self.run_part(address, messages, merge_adjacent, false, false)
+            .map_err(|e| e.unwrap_or(Nacked::Address))
+    }
+
+    /// The address of a transfer left open by [`transfer_part`](Self::transfer_part).
+    pub fn open_transfer(&self) -> Option<u16> {
+        self.open.map(|(address, _)| address)
+    }
+
+    /// Runs part of a transfer, for a controller that hands over one byte at a time. With
+    /// `continue_first` the first message continues the last message of the transfer left open
+    /// to `address` (same direction, no repeated start); every other message starts with a
+    /// (repeated) start. With `keep_open` no stop follows, and the bus stays with this transfer;
+    /// a transfer to another address first stops the open one. Without messages and
+    /// `keep_open` it only sends the stop.
+    ///
+    /// # Errors
+    /// `Err(Some(_))` when the address or a byte is not acknowledged (the transfer then ends);
+    /// `Err(None)` when there is nothing to continue.
+    /// @relation(PRT-002, scope=function)
+    pub fn transfer_part(
+        &mut self,
+        address: u16,
+        messages: &mut [Message<'_>],
+        continue_first: bool,
+        keep_open: bool,
+    ) -> Result<(), Option<Nack>> {
+        self.run_part(address, messages, false, continue_first, keep_open)
+            .map_err(|e| e.map(|_| Nack))
+    }
+
+    fn run_part(
+        &mut self,
+        address: u16,
+        messages: &mut [Message<'_>],
+        merge_adjacent: bool,
+        continue_first: bool,
+        keep_open: bool,
+    ) -> Result<(), Option<Nacked>> {
+        let mut start = self.clock.now().max(self.last_end);
+        let open = self.open;
+        let continuing = open.filter(|(a, _)| *a == address).map(|(_, read)| read);
+        let first_read = messages.first().map(|m| matches!(m, Message::Read(_)));
+        if continue_first && (continuing.is_none() || continuing != first_read) {
+            return Err(None);
+        }
+        if messages.is_empty() && (keep_open || continuing.is_none()) {
+            // Nothing to send: an open transfer stays open; without one there is nothing to stop.
+            return Ok(());
+        }
+        self.open = None;
+        if let Some((open_address, _)) = open.filter(|(a, _)| *a != address) {
+            // A new transfer: the open one gets its stop first.
+            let stop = start + self.scl.cycles(STOP);
+            if let Some(target) = self.targets.get_mut(&open_address) {
+                target.advance(stop);
+                target.stop();
+            }
+            start = stop;
+        }
         let mut timeline = Timeline {
-            start: self.clock.now().max(self.last_end),
+            start,
             scl: self.scl,
             bits: 0,
         };
-        let result = self.run_timed(&mut timeline, address, messages, merge_adjacent);
-        let end = timeline.after(STOP);
+        let special = address == ALERT_RESPONSE || address == GENERAL_CALL;
+        let (result, last) = if continuing.is_some() && messages.is_empty() {
+            // Only the stop.
+            let at = timeline.peek(STOP);
+            if let Some(target) = self.targets.get_mut(&address) {
+                target.advance(at);
+                target.stop();
+            }
+            (Ok(()), continuing)
+        } else if special || continuing.is_none() && !keep_open && !continue_first {
+            let result = self.run_timed(&mut timeline, address, messages, merge_adjacent);
+            (result, None)
+        } else {
+            self.run_open(
+                &mut timeline,
+                address,
+                messages,
+                continue_first.then_some(continuing).flatten(),
+                keep_open,
+            )
+        };
+        let end = if keep_open && result.is_ok() && !special {
+            self.open = Some((address, last.unwrap_or(false)));
+            timeline.now()
+        } else {
+            timeline.after(STOP)
+        };
         self.last_end = end;
         self.clock.advance_to(end);
-        result
+        result.map_err(Some)
+    }
+
+    /// Messages of an open transfer: the first continues the open message if `continuing`;
+    /// the stop only unless `keep_open`. Returns the direction of the last message.
+    fn run_open(
+        &mut self,
+        timeline: &mut Timeline,
+        address: u16,
+        messages: &mut [Message<'_>],
+        continuing: Option<bool>,
+        keep_open: bool,
+    ) -> (Result<(), Nacked>, Option<bool>) {
+        let Some(target) = self.targets.get_mut(&address) else {
+            timeline.after(START_AND_ADDRESS);
+            return (Err(Nacked::Address), None);
+        };
+        let mut last = continuing;
+        for (i, message) in messages.iter_mut().enumerate() {
+            let read = matches!(message, Message::Read(_));
+            if !(i == 0 && continuing == Some(read)) {
+                target.advance(timeline.after(START_AND_ADDRESS));
+                if target.start(read).is_err() {
+                    return (Err(Nacked::Address), None);
+                }
+            }
+            last = Some(read);
+            match message {
+                Message::Write(bytes) => {
+                    for byte in *bytes {
+                        target.advance(timeline.after(BYTE));
+                        if target.write(*byte).is_err() {
+                            target.advance(timeline.peek(STOP));
+                            target.stop();
+                            return (Err(Nacked::Data), None);
+                        }
+                    }
+                }
+                Message::Read(buffer) => {
+                    for byte in buffer.iter_mut() {
+                        target.advance(timeline.now());
+                        *byte = target.read();
+                        timeline.after(BYTE);
+                    }
+                }
+            }
+        }
+        if !keep_open {
+            target.advance(timeline.peek(STOP));
+            target.stop();
+        }
+        (Ok(()), last)
     }
 
     /// @relation(PRT-004, scope=function)

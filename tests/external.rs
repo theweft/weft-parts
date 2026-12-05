@@ -291,6 +291,50 @@ fn reactions_at_the_same_time_come_with_a_sync_then() {
     assert_eq!(reply, format!("ok {MS} -"));
 }
 
+/// A controller that hands over one byte at a time (QEMU) sends an open transfer: `w +`,
+/// `W<byte> +`, `r0 +`, `R1 +`, then the stop; it reads what one request reads, in the same bus
+/// time, and an address NACK in the EEPROM's write cycle reaches it.
+/// @relation(PRT-017, scope=function)
+#[test]
+fn i2c_can_come_byte_by_byte() {
+    let mut sched = scheduler();
+    let fake = external(&mut sched, "mcu", |mut sim| {
+        sim.reply("hello 1 mcu");
+        let whole = sim.reply("i2c 0 SDA 0x50 w0000 r2");
+        let mut t: u64 = number(whole.split(' ').nth(1).unwrap());
+        let mut bytes = String::new();
+        for op in ["w +", "W00 +", "W00 +", "r0 +", "R1 +", "R1 +", ""] {
+            let reply = sim.reply(format!("i2c {t} SDA 0x50 {op}").trim_end());
+            let words: Vec<&str> = reply.split(' ').collect();
+            assert_eq!(words[0], "ok", "{op}: {reply}");
+            t = number(words[1]);
+            if op.starts_with('R') {
+                bytes.push_str(words[2]);
+            }
+        }
+        let byte_time = t - number(whole.split(' ').nth(1).unwrap());
+        // A write starts the write cycle: the address is not acknowledged until it ends.
+        let write = sim.reply(&format!("i2c {t} SDA 0x50 w000012"));
+        let t = number(write.split(' ').nth(1).unwrap());
+        let polled = sim.reply(&format!("i2c {t} SDA 0x50 w +"));
+        let t = number(polled.split(' ').nth(1).unwrap());
+        let continued = sim.reply(&format!("i2c {t} SDA 0x50 R1"));
+        (whole, bytes, byte_time, polled, continued)
+    });
+    let error = sched.run_until(ms(50)).unwrap_err();
+    let (whole, bytes, byte_time, polled, continued) = fake.join().unwrap();
+    // 2 + 10 + 2 * 9 + 10 + 2 * 9 + 1 SCL periods at 100 kHz.
+    assert_eq!(whole, "ok 570000 ffff");
+    assert_eq!(bytes, "ffff");
+    assert_eq!(byte_time, 570_000, "the same bus time");
+    assert!(polled.starts_with("nack "), "{polled}");
+    assert!(
+        continued.starts_with("err no open i2c transfer"),
+        "{continued}"
+    );
+    assert!(matches!(error, RunError::External { .. }), "{error:?}");
+}
+
 /// An in-process initiator pulls ALERT low at 5 ms and releases it at 6 ms.
 fn pulse_alert(sched: &mut Scheduler) {
     sched

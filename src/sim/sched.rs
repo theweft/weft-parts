@@ -621,6 +621,22 @@ impl Cx {
             .unwrap_or(Err(Nack))
     }
 
+    /// Part of an I2C transfer for an external initiator (see
+    /// [`I2cBus::transfer_part`](super::I2cBus::transfer_part)).
+    pub(crate) fn transfer_part(
+        &self,
+        bus: &str,
+        address: u16,
+        messages: &mut [Message<'_>],
+        continue_first: bool,
+        keep_open: bool,
+    ) -> Result<(), Option<Nack>> {
+        self.on_bus(bus, |b| {
+            b.transfer_part(address, messages, continue_first, keep_open)
+        })
+        .unwrap_or(Err(Some(Nack)))
+    }
+
     /// Runs `f` on the bus `bus` at the local time, moves the local time to the end of the
     /// bus's last transfer and settles the nets there. `None` for an unknown bus.
     fn on_bus<R>(&self, bus: &str, f: impl FnOnce(&mut super::I2cBus) -> R) -> Option<R> {

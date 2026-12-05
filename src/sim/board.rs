@@ -391,6 +391,28 @@ impl BoardSim {
         result
     }
 
+    /// Runs part of a transfer on the bus on SDA net `bus` (see [`I2cBus::transfer_part`]),
+    /// then lets the nets settle.
+    ///
+    /// # Errors
+    /// `Err(Some(_))` when not acknowledged or the bus is unknown; `Err(None)` when there is
+    /// nothing to continue.
+    pub fn transfer_part(
+        &mut self,
+        bus: &str,
+        address: u16,
+        messages: &mut [Message<'_>],
+        continue_first: bool,
+        keep_open: bool,
+    ) -> Result<(), Option<Nack>> {
+        let result = match self.bus_mut(bus) {
+            Some(b) => b.transfer_part(address, messages, continue_first, keep_open),
+            None => Err(Some(Nack)),
+        };
+        self.settle();
+        result
+    }
+
     /// The level of net `label`, if it is simulated (a model pin is on it or a test drives it).
     pub fn net(&self, label: &str) -> Option<NetState> {
         self.nets.get(self.net_name(label)?)?.state

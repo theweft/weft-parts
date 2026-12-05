@@ -148,3 +148,88 @@ fn alert_response_address_is_reserved() {
         Err(Nack)
     );
 }
+
+/// A controller that hands over one byte at a time (QEMU's I2C slave interface) gets the same
+/// data and the same bus time from an open transfer as from one whole transfer.
+/// @relation(PRT-002, scope=function)
+#[test]
+fn an_open_transfer_byte_by_byte_equals_a_whole_one() {
+    let eeprom = || {
+        let mut at24 = At24::new(4096, 32).unwrap();
+        at24.set_write_cycle(Duration::ZERO);
+        at24
+    };
+    let mut whole_bus = I2cBus::with_clock(VirtualClock::new());
+    whole_bus.attach(0x50, Box::new(eeprom())).unwrap();
+    whole_bus
+        .transfer(0x50, &mut [Message::Write(&[0, 0, 1, 2, 3])])
+        .unwrap();
+    let mut whole = [0; 3];
+    let start = whole_bus.busy_until();
+    whole_bus
+        .transfer(
+            0x50,
+            &mut [Message::Write(&[0, 0]), Message::Read(&mut whole)],
+        )
+        .unwrap();
+    let whole_time = whole_bus.busy_until().saturating_duration_since(start);
+
+    let mut bus = I2cBus::with_clock(VirtualClock::new());
+    bus.attach(0x50, Box::new(eeprom())).unwrap();
+    bus.transfer(0x50, &mut [Message::Write(&[0, 0, 1, 2, 3])])
+        .unwrap();
+    let start = bus.busy_until();
+    bus.transfer_part(0x50, &mut [Message::Write(&[])], false, true)
+        .unwrap();
+    for b in [0, 0] {
+        bus.transfer_part(0x50, &mut [Message::Write(&[b])], true, true)
+            .unwrap();
+    }
+    assert_eq!(bus.open_transfer(), Some(0x50));
+    // Repeated start for the read, then one byte at a time.
+    bus.transfer_part(0x50, &mut [Message::Read(&mut [])], false, true)
+        .unwrap();
+    let mut parts = [0; 3];
+    for slot in &mut parts {
+        let mut byte = [0];
+        bus.transfer_part(0x50, &mut [Message::Read(&mut byte)], true, true)
+            .unwrap();
+        *slot = byte[0];
+    }
+    bus.transfer_part(0x50, &mut [], false, false).unwrap();
+    assert_eq!(bus.open_transfer(), None);
+    assert_eq!(parts, whole);
+    assert_eq!(
+        bus.busy_until().saturating_duration_since(start),
+        whole_time
+    );
+}
+
+/// @relation(PRT-002, scope=function)
+#[test]
+fn an_open_transfer_reports_nacks_and_what_cannot_continue() {
+    let mut bus = I2cBus::with_clock(VirtualClock::new());
+    bus.attach(0x50, Box::new(At24::new(4096, 32).unwrap()))
+        .unwrap();
+    // Nothing open to continue.
+    assert_eq!(
+        bus.transfer_part(0x50, &mut [Message::Write(&[0])], true, true),
+        Err(None)
+    );
+    assert_eq!(
+        bus.transfer_part(0x51, &mut [Message::Write(&[])], false, true),
+        Err(Some(Nack))
+    );
+    assert_eq!(bus.open_transfer(), None, "a NACK ends the transfer");
+    // A write, then the EEPROM's write cycle: its address is not acknowledged.
+    bus.transfer(0x50, &mut [Message::Write(&[0, 0, 7])])
+        .unwrap();
+    assert_eq!(
+        bus.transfer_part(0x50, &mut [Message::Write(&[])], false, true),
+        Err(Some(Nack))
+    );
+    // Stopping when nothing is open does nothing.
+    let before = bus.busy_until();
+    bus.transfer_part(0x50, &mut [], false, false).unwrap();
+    assert_eq!(bus.busy_until(), before);
+}

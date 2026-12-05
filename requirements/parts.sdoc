@@ -294,7 +294,7 @@ STATUS: Active
 VERIFICATION: Test
 TITLE: External initiators
 STATEMENT: >>>
-Another simulator shall be able to join a run as an initiator over a byte stream, with a versioned line protocol: sync, I2C transfers, net drives and reads, edge waits, and watched nets whose changes are delivered in time order once its time has reached them; a sync shall name the earliest time a model or another initiator can change a net next. It shall see the same times as an in-process initiator doing the same, and a protocol violation, failure or disconnect shall stop the run with the initiator's name and the reason.
+Another simulator shall be able to join a run as an initiator over a byte stream, with a versioned line protocol: sync, I2C transfers (also left open and continued, for controllers that hand over one byte at a time), net drives and reads, edge waits, and watched nets whose changes are delivered in time order once its time has reached them; a sync shall name the earliest time a model or another initiator can change a net next. It shall see the same times as an in-process initiator doing the same, and a protocol violation, failure or disconnect shall stop the run with the initiator's name and the reason.
 <<<
 RATIONALE: >>>
 QEMU with -icount and Renode run MCU and SoC firmware against the chip models; the CM5 twin hub is this scheduler with external initiators (weft-design docs/23 §9, docs/04).

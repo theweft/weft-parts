@@ -16,7 +16,7 @@
 //! |---|---|
 //! | `hello 1 <name>` | `hello 1 <now> <quantum>` |
 //! | `sync <t>` | `ok <t> <next>\|-` |
-//! | `i2c <t> <bus> <addr> <op>...`, op `w<hex>` or `r<count>` | `ok <end> <hex per read>...` or `nack <end>` |
+//! | `i2c <t> <bus> <addr> <op>... [+]`, op `w<hex>`, `r<count>`, first op also `W<hex>` or `R<count>` | `ok <end> <hex per read>...` or `nack <end>` |
 //! | `spi <t> <bus> <cs> <op>... [+]`, op `w<hex>`, `r<count>`, `x<hex>` or `d<ns>` | `ok <end> <hex per r and x>...` |
 //! | `drive <t> <net> high\|low\|released` | `ok <t>` |
 //! | `net <t> <net>` | `ok <t> high\|low\|floating\|contention\|none` |
@@ -30,6 +30,13 @@
 //! simulator's time reaches it, so the simulator never hears of its own future. Anything else (bad syntax, time going backwards, an unknown
 //! net or bus, the stream closing before `bye`) is answered with `err <message>` where possible
 //! and stops the run with [`RunError::External`](super::RunError::External).
+//!
+//! `i2c` runs a transfer: every op is a message, starting with a (repeated) start. A final `+`
+//! leaves the transfer open (no stop); the next `i2c` request to the same address continues it,
+//! where an uppercase first op (`W`, `R`) continues the open message itself (no repeated start),
+//! and a request without ops and without `+` sends the stop. So a controller that hands over one
+//! byte at a time (QEMU's I2C slave interface) sends `w +`, then `W<byte> +` for each byte, then
+//! the stop.
 //!
 //! `spi` runs a transaction on the bus on SCK net `bus` with the chip selected by net `cs`: `w`
 //! writes, `r` reads (sending 0x00), `x` sends and receives at once, `d` waits with the chip
@@ -295,15 +302,25 @@ impl Session<'_> {
 
     fn i2c(&mut self, t: &str, bus: &str, addr: &str, ops: &[&str]) -> Result<(), ExternalError> {
         let address = u16::try_from(number(addr)?).or_else(|_| fail("address too large"))?;
+        let (ops, keep_open) = match ops {
+            [rest @ .., "+"] => (rest, true),
+            _ => (ops, false),
+        };
         // Parsed before any time passes: a bad request changes nothing.
         let mut writes = Vec::new();
         let mut reads = Vec::new();
         let mut kinds = Vec::new();
-        for op in ops {
-            if let Some(hex) = op.strip_prefix('w') {
+        let mut continue_first = false;
+        for (i, op) in ops.iter().enumerate() {
+            let continues = op.starts_with(['W', 'R']);
+            if continues && i > 0 {
+                return fail(format!("only the first op can continue: {op}"));
+            }
+            continue_first |= continues;
+            if let Some(hex) = op.strip_prefix(['w', 'W']) {
                 kinds.push(true);
                 writes.push(from_hex(hex)?);
-            } else if let Some(count) = op.strip_prefix('r') {
+            } else if let Some(count) = op.strip_prefix(['r', 'R']) {
                 let count = usize::try_from(number(count)?).or_else(|_| fail("read too long"))?;
                 kinds.push(false);
                 reads.push(vec![0; count]);
@@ -327,8 +344,16 @@ impl Session<'_> {
                 }
             })
             .collect();
-        let result = self.cx.transfer(bus, address, &mut messages);
+        let result = if keep_open || continue_first || ops.is_empty() {
+            self.cx
+                .transfer_part(bus, address, &mut messages, continue_first, keep_open)
+        } else {
+            self.cx.transfer(bus, address, &mut messages).map_err(Some)
+        };
         drop(messages);
+        if let Err(None) = result {
+            return fail(format!("no open i2c transfer to continue at {addr}"));
+        }
         let end = self.cx.now();
         self.time = end;
         let line = match result {

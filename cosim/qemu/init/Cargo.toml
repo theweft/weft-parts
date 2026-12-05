@@ -1,0 +1,19 @@
+[package]
+name = "weft-twin-init"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "/init of the CM5 twin's test guest: stock Linux drivers against weft-parts' chip models."
+
+# Its own workspace: an aarch64 Linux target, not part of weft-parts' build.
+[workspace]
+
+[dependencies]
+libc = "=0.2.191"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
