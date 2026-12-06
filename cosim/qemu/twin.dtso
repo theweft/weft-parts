@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2026 The weft authors
+// SPDX-License-Identifier: MIT
+//
+// The test HAT (tests/fixtures/hat_spi.net) on the CM5's 40-pin header, as the twin wires it:
+// I2C1 on GPIO 2/3 (24LC32A EEPROM at 0x50, its WP on GPIO 17; ADS1115 at 0x48, its ALERT/RDY on
+// GPIO 4), SPI0 on GPIO 9 to 11 with chip select 0 on GPIO 8 (25AA02E48), MCP4728's LDAC on
+// GPIO 27. Applied to the firmware's bcm2712-rpi-cm5-cm5io.dtb with fdtoverlay.
+/dts-v1/;
+/plugin/;
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <100000>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	eeprom@50 {
+		compatible = "atmel,24c32";
+		reg = <0x50>;
+		// High protects: at24 drives it low while it writes
+		wp-gpios = <&gpio 17 0>;
+	};
+
+	adc@48 {
+		compatible = "ti,ads1115";
+		reg = <0x48>;
+		interrupt-parent = <&gpio>;
+		// IRQ_TYPE_EDGE_FALLING: ALERT/RDY is open drain, active low
+		interrupts = <4 2>;
+	};
+};
+
+&spi0 {
+	status = "okay";
+
+	eeprom@0 {
+		compatible = "atmel,at25";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		size = <256>;
+		pagesize = <16>;
+		address-width = <8>;
+	};
+};
+
+&spidev0 {
+	status = "disabled";
+};

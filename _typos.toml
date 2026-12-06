@@ -4,3 +4,12 @@
 PN = "PN"
 # Write enable latch, a status bit of SPI EEPROMs and flash.
 WEL = "WEL"
+# Synopsys, the company (DesignWare IP).
+Synopsys = "Synopsys"
+# Slave enable register of the DesignWare SPI controller.
+SER = "SER"
+ser = "ser"
+
+[default]
+# Nix base32 hashes are not words.
+extend-ignore-re = ["\"[0-9a-z]{52}\""]

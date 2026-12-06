@@ -71,9 +71,9 @@ cosim:
 bench:
     cargo test --locked --release --test handover -- --ignored --nocapture
 
-# The CM5 twin (weft-design docs/23 §9.6): Linux in QEMU (raspi4b, TCG with -icount) with the
-# stock at24 and ti-ads1015 drivers against the chip models, through cosim/qemu/weft_hub_i2c.c.
-# Run in `nix develop .#twin` (Linux).
+# The CM5 twin (weft-design docs/23 §9.7): Raspberry Pi OS's kernel in QEMU (raspi5b, the CM5's
+# BCM2712, with RP1 behind PCIe2; TCG with -icount) and its stock I2C, SPI and GPIO drivers
+# against the chip models, through cosim/qemu. Run in `nix develop .#twin` (Linux).
 twin:
     cd cosim/qemu/init && cargo fmt --check && cargo clippy --locked --release -- -D warnings && cargo build --locked --release
     cosim/qemu/guest.sh target/twin

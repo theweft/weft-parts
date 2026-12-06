@@ -167,10 +167,13 @@ peripherals that forward an emulated I2C and SPI controller to the hub and join 
 board's nets, and STM32F746 firmware that drives the HAT's EEPROM and ADC models through the
 `eeprom24x` and `ads1x1x` crates and an SPI EEPROM through `eeprom25aa02e48`, write-protects the
 EEPROM from a pin and sleeps until the ADC's ALERT/RDY interrupts; `just cosim` (in `nix develop .#cosim`, Linux) builds it and checks the results and the
-timing on the hub's clock. `cosim/qemu` is the CM5 twin's first step: a QEMU device that
-forwards an emulated I2C controller to the hub, and Linux on QEMU's `raspi4b` (TCG with `-icount`,
-deterministic) whose stock `at24` and `ti-ads1015` drivers read the HAT's EEPROM and ADC models;
-`just twin` in `nix develop .#twin` (Linux; builds QEMU once). `just bench` measures handovers: about 7 µs each, and a firmware-like
+timing on the hub's clock. `cosim/qemu` is the CM5 twin: Raspberry Pi OS's
+kernel on QEMU's out-of-tree `raspi5b` machine (the CM5's BCM2712, from rpi5_machine) with an RP1
+model behind PCIe2 (I2C, SPI, GPIO and its MSI-X interrupts) and QEMU devices that join RP1's buses
+and pins to the hub; TCG with `-icount`, deterministic to the nanosecond. The stock `at24`, `at25`
+and `ti-ads1015` drivers drive the HAT's EEPROMs and ADC, including WP, an ALERT interrupt and a
+GPIO toggled from user space; `just twin` in `nix develop .#twin` (Linux; builds QEMU once, CI
+caches it). `just bench` measures handovers: about 7 µs each, and a firmware-like
 workload runs about 30 times faster than real time.
 
 ## Adding a chip

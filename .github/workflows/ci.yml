@@ -29,3 +29,28 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
       - run: nix develop .#cosim --command just cosim
+
+  # The CM5 twin (Linux): Raspberry Pi OS's kernel in QEMU (raspi5b with RP1) against the chip
+  # models. Building the patched QEMU takes long, so its closure is cached under a key made of
+  # what defines it: it is built again only when the flake, its lock or the QEMU sources change.
+  twin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - id: qemu-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/qemu-cache
+          key: weft-qemu-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'cosim/qemu/*.c', 'cosim/qemu/*.h', 'cosim/qemu/patch-qemu.sh') }}
+      - name: QEMU from the cache
+        if: steps.qemu-cache.outputs.cache-hit == 'true'
+        run: nix copy --no-check-sigs --from "file://$HOME/qemu-cache" .#weft-qemu
+      - name: Build QEMU and cache it
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        run: |
+          nix build --no-link .#weft-qemu
+          nix copy --to "file://$HOME/qemu-cache" .#weft-qemu
+      - run: nix develop .#twin --command just twin

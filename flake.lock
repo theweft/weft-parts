@@ -19,7 +19,25 @@
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
+        "rpi5-machine": "rpi5-machine",
         "rust-overlay": "rust-overlay"
+      }
+    },
+    "rpi5-machine": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794774824,
+        "narHash": "sha256-8TKkE4MH7bWYwSi5hwt/RDmc/GtnFyx0XTRz1Oup9yk=",
+        "owner": "hatter6822",
+        "repo": "rpi5_machine",
+        "rev": "7128b0247c898aaf70dd620419165af45b63d78a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hatter6822",
+        "repo": "rpi5_machine",
+        "rev": "7128b0247c898aaf70dd620419165af45b63d78a",
+        "type": "github"
       }
     },
     "rust-overlay": {
