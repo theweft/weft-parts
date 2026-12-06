@@ -14,7 +14,8 @@
 //!   mainline), `at25_wait_ready` passes `read_poll_timeout` its sleep, timeout and
 //!   sleep-before-read arguments shifted by one (`false, USEC_PER_MSEC, USEC_PER_MSEC *
 //!   EE_TIMEOUT`), so it polls without sleeping and gives up after 1 ms, before the EEPROM's write
-//!   cycle (up to 5 ms) ends. The data arrives anyway; the read after the cycle shows it;
+//!   cycle (up to 5 ms) ends. The data arrives anyway; the read after the cycle shows it. Fixed
+//!   by "eeprom: at25: fix read_poll_timeout argument order" (2026-08, not applied yet);
 //! - the GPIO character device toggles the DAC's LDAC (GPIO 27).
 //!
 //! Prints one result line and `done`, then powers off.
